@@ -248,6 +248,7 @@ export function Running({ state, actions }: Props) {
 
 function Charge({ billed, buffer }: { billed: number | null; buffer: number }) {
   if (billed == null) return null;
+  if (billed === 0) return <dl className="charge"><dt>Charged</dt><dd>No minutes deducted</dd></dl>;
   if (!buffer) {
     return <dl className="charge"><dt>Charged</dt><dd>{readableSeconds(billed)}</dd></dl>;
   }

@@ -502,7 +502,8 @@ for (const mode of ['new', 'legacy']) {
     await expectRoute(page, 'result', 8000);
     await see(page, "The build didn't finish");
     await see(page, 'npm test exited with code 1');
-    await see(page, mode === 'new' ? '3 min 10 s' : '3 min');
+    assert.equal((await server(page)).jobs.find(job => job.status === 'failed').billed, 0);
+    await see(page, 'No minutes deducted');
     await shot(page, `${mode}-failed`);
     await back(page).click();
     await expectRoute(page, 'plan');

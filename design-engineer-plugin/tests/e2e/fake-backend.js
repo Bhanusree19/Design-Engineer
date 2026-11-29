@@ -351,7 +351,7 @@
         j.polls++;
         if (j.polls >= 1) j.status = 'running';
         if (j.polls >= S.jobPollsToFinish) {
-          const charged = S.nextRunSeconds + (isNew() ? 10 : 0);
+          const charged = S.nextJobFails ? 0 : S.nextRunSeconds + (isNew() ? 10 : 0);
           j.billed = charged;
           S.usage.usedSeconds += charged; S.usage.availableSeconds -= charged; S.usage.remainingSeconds -= charged;
           if (S.nextJobFails) { j.status = 'failed'; j.error = 'npm test exited with code 1'; }
