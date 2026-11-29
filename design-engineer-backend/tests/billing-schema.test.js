@@ -4,8 +4,9 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const sqlDir=path.join(__dirname,'..','supabase');
-const migration=fs.readFileSync(path.join(sqlDir,'008_minute_billing.sql'),'utf8');
-const schema=fs.readFileSync(path.join(sqlDir,'schema.sql'),'utf8');
+const readSql=file=>fs.readFileSync(path.join(sqlDir,file),'utf8').replace(/\r\n/g,'\n');
+const migration=readSql('008_minute_billing.sql');
+const schema=readSql('schema.sql');
 
 test('migration 008 has correctly paired PostgreSQL function and DO delimiters',()=>{
   for(const tag of ['$$','$billing_plans$','$legacy_job_columns$','$stale_job$']){
@@ -40,7 +41,7 @@ test('fresh schema embeds the exact current migration 008',()=>{
  assert.equal(schema.split(marker)[1].split(next)[0],migration);
 });
 
-const fixes=fs.readFileSync(path.join(sqlDir,'009_minute_billing_fixes.sql'),'utf8');
+const fixes=readSql('009_minute_billing_fixes.sql');
 test('fresh schema embeds the exact current migration 009',()=>{
  const marker='\n-- DEPLOYMENT 06b: build-minute renewal, refund and history fixes\n';
  assert.ok(schema.includes(marker));
@@ -60,7 +61,7 @@ test('migration 009 keeps minute billing and pairs its delimiters',()=>{
  }
 });
 
-const repoCtx=fs.readFileSync(path.join(sqlDir,'010_repo_context.sql'),'utf8');
+const repoCtx=readSql('010_repo_context.sql');
 test('fresh schema embeds the exact current migration 010 (repository context)',()=>{
  const marker='\n-- DEPLOYMENT 07: repository context\n';
  assert.ok(schema.includes(marker));
@@ -70,7 +71,7 @@ test('fresh schema embeds the exact current migration 010 (repository context)',
  assert.equal((repoCtx.split('$stack_source$').length-1)%2,0);
 });
 
-const flow=fs.readFileSync(path.join(sqlDir,'011_flow_revamp.sql'),'utf8');
+const flow=readSql('011_flow_revamp.sql');
 test('fresh schema embeds the exact current migration 011 (flow revamp)',()=>{
  const marker='\n-- DEPLOYMENT 09: flow revamp\n';
  assert.ok(schema.includes(marker));
@@ -100,7 +101,7 @@ test('migration 011 adds project repository links with RLS',()=>{
  assert.match(flow,/add column if not exists ai_agent text/);
 });
 
-const recurring=fs.readFileSync(path.join(sqlDir,'012_recurring_subscriptions.sql'),'utf8');
+const recurring=readSql('012_recurring_subscriptions.sql');
 test('fresh schema includes exact recurring migration, idempotent capture and restricted RPC',()=>{
  const marker='\n-- DEPLOYMENT 12: Razorpay recurring subscriptions and expiry\n';
  assert.equal(schema.split(marker)[1].split('\n-- DEPLOYMENT 13: design fidelity references\n')[0],recurring);
@@ -113,7 +114,7 @@ test('fresh schema includes exact recurring migration, idempotent capture and re
    assert.ok(recurring.includes('grant execute on function public.'+fn+' to service_role'));
 });
 
-const fidelitySql=fs.readFileSync(path.join(sqlDir,'013_fidelity.sql'),'utf8');
+const fidelitySql=readSql('013_fidelity.sql');
 test('migration 013 adds reference images without replacing subscription migration 012',()=>{
  const marker='\n-- DEPLOYMENT 13: design fidelity references\n';
  assert.equal(schema.split(marker)[1].split('\n-- DEPLOYMENT 14:')[0].trimEnd(),fidelitySql.trimEnd());
@@ -122,7 +123,7 @@ test('migration 013 adds reference images without replacing subscription migrati
  assert.doesNotMatch(fidelitySql,/drop\\s+(table|column)/i);
 });
 
-const adminAccess=fs.readFileSync(path.join(sqlDir,'014_admin_fidelity_access.sql'),'utf8');
+const adminAccess=readSql('014_admin_fidelity_access.sql');
 test('migration 014 removes authenticated access to raw fidelity job results',()=>{
  assert.ok(adminAccess.includes('revoke select (result) on table public.implementation_jobs from authenticated'));
  assert.ok(adminAccess.includes('revoke select (result) on table public.implementation_jobs from anon'));

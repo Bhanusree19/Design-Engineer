@@ -44,6 +44,10 @@ export class DesignEngineerJobContainer extends Container {
   defaultPort=4000;
   sleepAfter='18m';
   envVars={...backendEnv,DESIGN_ENGINEER_ROLE:'job'};
+
+  async stopIfRunning() {
+    if (this.ctx.container.running) await this.destroy();
+  }
 }
 export function isAllowedRoute(path){
   return path==='/healthz'||path==='/auth'||path.startsWith('/auth/')||
@@ -101,6 +105,9 @@ async function routeInternal(request,env,apiContainer=(binding)=>
     execution:'per-job-container',queueConnected:!!env.JOBS_QUEUE
   },{headers:{'cache-control':'no-store'}});
   if(!isAllowedRoute(url.pathname))return jsonError('Route not found.',404,'NOT_FOUND');
+  if(env.BUILD_DISPATCH_PAUSED==='1'&&request.method==='POST'&&
+     (url.pathname==='/api/screens/implement'||url.pathname==='/api/jobs'))
+    return jsonError('Build dispatch is temporarily paused.',503,'BUILD_DISPATCH_PAUSED');
   const missing=missingConfig(env);
   if(missing.length)return jsonError(
     'Cloudflare container secrets missing: '+missing.join(', '),503,'CLOUDFLARE_CONFIG_MISSING');
@@ -155,7 +162,7 @@ export async function consume(batch,env,jobContainer=(binding,id)=>getContainer(
       message.ack();
       continue;
     }
-    if(missingConfig(env).length){
+    if(env.BUILD_DISPATCH_PAUSED==='1'||missingConfig(env).length){
       message.retry({delaySeconds:30});
       continue;
     }
@@ -181,13 +188,14 @@ export async function consume(batch,env,jobContainer=(binding,id)=>getContainer(
 }
 // Reconcile expired queued/running jobs via the SAME transactional RPC as
 // normal job termination. A raw UPDATE would strand quota reservations.
-export async function reconcileStaleJobs(env,fetchImpl=fetch){
+export async function reconcileStaleJobs(env,fetchImpl=fetch,
+  jobContainer=(binding,id)=>getContainer(binding,id)){
   if(!env.SUPABASE_URL||!env.SUPABASE_SERVICE_ROLE_KEY)return;
   const key=env.SUPABASE_SERVICE_ROLE_KEY;
   const base=new URL('/rest/v1/implementation_jobs',env.SUPABASE_URL).toString();
   const auth={apikey:key,Authorization:'Bearer '+key,'Content-Type':'application/json'};
   for(const [status,field,ageMinutes] of [
-    ['running','started_at',35],
+    ['running','started_at',18],
     ['queued','created_at',50]
   ]){
     const cutoff=new Date(Date.now()-ageMinutes*60000).toISOString();
@@ -200,12 +208,22 @@ export async function reconcileStaleJobs(env,fetchImpl=fetch){
     }
     for(const job of await records.json()){
       if(!JOB_ID.test(job?.id||''))continue;
-      const final=await fetchImpl(new URL('/rest/v1/rpc/fail_stale_metered_job',
+      const final=await fetchImpl(new URL('/rest/v1/rpc/reconcile_expired_metered_job',
         env.SUPABASE_URL).toString(),{method:'POST',headers:auth,
-        body:JSON.stringify({p_job:job.id,
+        body:JSON.stringify({p_job:job.id,p_expected_status:status,p_cutoff:cutoff,
           p_error:status==='queued'?'Job expired in queue. Please approve again.':
             'Job timed out. Please approve again.'})});
-      if(!final.ok)console.warn('[Design Engineer] Cannot finalize expired job',final.status);
+      if(!final.ok){
+        console.warn('[Design Engineer] Cannot finalize expired job',final.status);
+        continue;
+      }
+      if(status==='running'&&(await final.json())===true){
+        try{
+          await jobContainer(env.JOB_CONTAINER,'job-'+job.id).stopIfRunning();
+        }catch{
+          console.warn('[Design Engineer] Could not stop expired job container',job.id);
+        }
+      }
     }
   }
 }

@@ -2716,10 +2716,12 @@ app.get('/api/jobs/:jobId',async(req,res)=>{
   }catch{return res.status(503).json({error:'Cannot read job status. Retry shortly.'})}
 });
 
+const { LIMITS, runBoundedJob } = require('./services/job-lifecycle');
+
 // Internal endpoint is unreachable from the public Worker and enabled only
 // inside a Cloudflare per-job Container. No user JWT or provider key is passed
 // through the Queue or public API response.
-let jobDispatchActive=false;
+let jobDispatchState='idle';
 function exitIdleJob(){
   if(process.env.DESIGN_ENGINEER_ROLE==='job') setTimeout(()=>process.exit(0),1000).unref();
 }
@@ -2735,77 +2737,45 @@ app.post('/internal/jobs/execute',async(req,res)=>{
   const jobId=req.body?.jobId;
   if(!validJobId(jobId))return res.status(400).json({error:'Invalid job.'});
   // Duplicate delivery must not terminate an active execution.
-  if(jobDispatchActive)return res.status(503).json({error:'Job dispatch already in progress.'});
-  jobDispatchActive=true;
+  if(jobDispatchState==='claiming')return res.status(503).json({error:'Job claim in progress.'});
+  if(jobDispatchState==='running')return res.status(202).json({accepted:false,jobId});
+  jobDispatchState='claiming';
+  const claimDeadline=setTimeout(()=>process.exit(1),LIMITS.claimMs);
   try{
-    // The claim and quota reservation are transactionally owned by Postgres.
     const job=await billing.claimJob(jobId);
     if(!job){res.status(200).json({accepted:false});exitIdleJob();return;}
+    jobDispatchState='running';
     res.status(202).json({accepted:true,jobId});
-    // Deliberately keep job execution asynchronous inside its OWN Container.
-    // Status is durable in Supabase; no long-lived Worker request is required.
-    void (async()=>{
-      let metering=false;
-      let stoppedForQuota=false;
-      // Emit consumed seconds to Supabase continuously. Once a reservation
-      // is exhausted, terminate the dedicated job container and its agent.
-      const heartbeat=setInterval(async()=>{
-        if(metering||stoppedForQuota)return;
-        metering=true;
-        try{
-          const metered=await billing.meterJob(jobId);
-          if(metered?.exhausted){
-            stoppedForQuota=true;
-            clearInterval(heartbeat);
-            await billing.finishJob(jobId,'failed',{errorCode:'OUT_OF_MINUTES'},
-              'Implementation ran out of included minutes. Upgrade or renew.');
-            // The isolated container exits, terminating remaining agent work.
-            process.exit(1);
-          }
-        }catch(error){
-          console.error('[Design Engineer] Minute metering unavailable:',error?.status||'error');
-          // Fail closed: do not execute unlimited code without accounting.
-          stoppedForQuota=true;
-          clearInterval(heartbeat);
-          await billing.finishJob(jobId,'failed',null,
-            'Implementation stopped because usage metering was unavailable.').catch(()=>{});
-          process.exit(1);
-        }finally{metering=false;}
-      },15000);
-      try {
+    void runBoundedJob({
+      execute:async()=>{
         const token=decryptText(job.encrypted_access_token);
-        // node:http, not fetch: fetch gives up on any response slower than
-        // 5 min (undici headersTimeout), which cut off every longer build.
         const result=await postLocalJson('http://127.0.0.1:'+PORT+'/api/screens/implement',{
           headers:{'Authorization':'Bearer '+token,'x-design-engineer-gateway':expected},
           body:{projectId:job.project_id,screens:job.screens},
-          timeoutMs:17*60*1000
+          timeoutMs:LIMITS.executionMs+LIMITS.settlementMs
         });
         const body=result.body||{};
         if(!result.ok||!body.implementations?.[0]?.pullRequestUrl){
-          // Carry the classified reason (never raw agent output) to the plugin.
-          const failure=new Error('Implementation failed. See server logs for details.');
+          const failure=new Error('Implementation failed.');
           failure.code=jobErrors.fromResponse(body).code;
           throw failure;
         }
-        await billing.finishJob(jobId,'completed',body.implementations[0]);
-      }catch(error){
-        const code=jobErrors.classify(error);
-        console.error('[Design Engineer] Isolated job failed',jobId,code);
-        await billing.finishJob(jobId,'failed',{errorCode:code},jobErrors.messageFor(code))
-          .catch(()=>{});
-      }finally{
-        clearInterval(heartbeat);
-        // One job per container. Terminate after status persistence, rather
-        // than paying for an idle job image or retaining decrypted credentials.
-        if(process.env.DESIGN_ENGINEER_ROLE==='job')
-          setTimeout(()=>process.exit(0),1000).unref();
-      }
-    })();
+        return body.implementations[0];
+      },
+      meter:()=>billing.meterJob(jobId),
+      classify:jobErrors.classify,
+      settle:({status,result})=>billing.finishJob(jobId,status,result,
+        status==='failed'?jobErrors.messageFor(result.errorCode):null),
+      exit:exitIdleJob
+    }).catch(()=>{
+      console.warn('[Design Engineer] Job settlement request failed',jobId);
+    });
   }catch(error){
     console.error('[Design Engineer] Could not claim job:',error?.name||'error');
     if(!res.headersSent)res.status(503).json({error:'Job dispatcher unavailable.'});
     exitIdleJob();
+  }finally{
+    clearTimeout(claimDeadline);
   }
 });
 

@@ -87,3 +87,47 @@ test('Edge-generated errors and backend-proxied errors return CORS headers',asyn
   assert.equal(unknown.status,404);
   cors(unknown);
 });
+
+test('stale reconciliation stops only running jobs it actually finalized',async()=>{
+  const expired='10000000-0000-0000-0000-000000000001';
+  const completed='10000000-0000-0000-0000-000000000002';
+  const queued='10000000-0000-0000-0000-000000000003';
+  const stops=[];
+  await worker.reconcileStaleJobs(env,async(input,options)=>{
+    const url=new URL(input);
+    if(options.method==='POST')return Response.json(JSON.parse(options.body).p_job!==completed);
+    return Response.json(url.searchParams.get('status')==='eq.running'
+      ?[{id:expired},{id:completed}]:[{id:queued}]);
+  },(_binding,name)=>({
+    async stopIfRunning(){stops.push(name)}
+  }));
+  assert.deepEqual(stops,['job-'+expired]);
+});
+
+test('stopping a dormant job never fetches its container',async()=>{
+  const job=new worker.DesignEngineerJobContainer();
+  let destroys=0;
+  job.ctx={container:{running:false}};
+  job.destroy=async()=>{destroys++};
+  await job.stopIfRunning();
+  assert.equal(destroys,0);
+  job.ctx.container.running=true;
+  await job.stopIfRunning();
+  assert.equal(destroys,1);
+});
+
+test('emergency pause rejects submissions and defers dispatch without opening containers',async()=>{
+  const paused={...env,BUILD_DISPATCH_PAUSED:'1'};
+  const response=await worker.route(new Request(base+'/api/screens/implement',{method:'POST'}),
+    paused,()=>{throw Error('Unexpected API container access')});
+  assert.equal(response.status,503);
+  assert.equal((await response.json()).code,'BUILD_DISPATCH_PAUSED');
+
+  const delays=[];
+  await worker.consume({messages:[{
+    body:{jobId:'10000000-0000-0000-0000-000000000001'},
+    ack(){throw Error('Unexpected acknowledgement')},
+    retry({delaySeconds}){delays.push(delaySeconds)},
+  }]},paused,()=>{throw Error('Unexpected job container access')});
+  assert.deepEqual(delays,[30]);
+});

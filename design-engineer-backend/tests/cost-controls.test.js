@@ -12,6 +12,6 @@ test('migration defers charging, caps charge, and guards duplicate settlement',(
 });
 test('duplicate dispatch cannot exit active job',()=>{
  const server=read('server.js');
- assert.match(server,/if\(jobDispatchActive\)return res.status\(503\)/);
+ assert.match(server,/if\(jobDispatchState==='running'\)return res.status\(202\)/);
  assert.match(server,/if\(!job\)\{res.status\(200\).json\(\{accepted:false\}\);exitIdleJob\(\);return;\}/);
 });

@@ -218,12 +218,12 @@ test('static server: serves files, falls back to the app shell, refuses to escap
   fs.writeFileSync(path.join(root, 'index.html'), '<p>shell</p>');
   fs.writeFileSync(path.join(root, 'app.js'), 'x=1');
   fs.writeFileSync(path.join(dir, 'secret.txt'), 'secret');
-  fs.symlinkSync(path.join(dir, 'secret.txt'), path.join(root, 'link.txt'));
+  fs.symlinkSync(dir, path.join(root, 'outside'), process.platform === 'win32' ? 'junction' : 'dir');
   const srv = await app.serveStatic(root);
   try {
     assert.equal(await (await fetch(srv.origin + '/app.js')).text(), 'x=1');
     assert.equal(await (await fetch(srv.origin + '/login')).text(), '<p>shell</p>');
-    assert.equal((await fetch(srv.origin + '/link.txt')).status, 404);
+    assert.equal((await fetch(srv.origin + '/outside/secret.txt')).status, 404);
     assert.notEqual(await (await fetch(srv.origin + '/%2e%2e/secret.txt')).text(), 'secret');
     assert.equal((await fetch(srv.origin + '/', { method: 'POST' })).status, 405);
   } finally { await srv.close(); }

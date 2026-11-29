@@ -15,6 +15,12 @@ const MESSAGES = Object.freeze({
     'Your AI provider is rate-limiting requests. Wait a minute, then try again.',
   MODEL_UNAVAILABLE:
     'The selected model is not available on your AI account. Choose another model, then try again.',
+  OUT_OF_MINUTES:
+    'Implementation ran out of included minutes. Upgrade or renew.',
+  EXECUTION_TIMEOUT:
+    'Implementation reached the service time limit. Try fewer screens at once.',
+  METERING_UNAVAILABLE:
+    'Implementation stopped because usage metering was unavailable.',
   AGENT_TIMEOUT:
     'The coding agent ran out of time before finishing. Try fewer screens at once.',
   CONTEXT_MISSING:

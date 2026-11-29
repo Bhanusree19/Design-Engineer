@@ -64,7 +64,7 @@ test('Gemini adapter rejects symlink paths without editing outside workspace',as
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'gemini-link-test-'));
  try{
   const ctx=path.join(root,'.design-engineer','context');await fs.mkdir(ctx,{recursive:true});
-  await fs.symlink(os.tmpdir(),path.join(root,'src'));
+  await fs.symlink(os.tmpdir(),path.join(root,'src'),process.platform==='win32'?'junction':'dir');
   await assert.rejects(gemini.execute({
    workspace:root,contextDir:ctx,model:'gemini-test-flash',apiKey:key,prompt:'Implement.',
    generateImpl:async()=>JSON.stringify({files:[{path:'src/escape.ts',content:'bad'}]})

@@ -105,6 +105,23 @@ begin
    and h->'builds'->0->>'projectName'='Scenario project'
    and (h->'builds'->0->>'screenCount')::int=1,'history lists the build with billed seconds');
  perform pg_temp.check(jsonb_array_length(h->'payments')=4,'history lists paid and refunded payments');
+
+ -- An expired queue read must not settle a job claimed in the interim.
+ job:=public.create_metered_job(u,proj,'[{"screen":"Home"}]'::jsonb,repeat('x',40));
+ update public.implementation_jobs set created_at=now()-interval '1 hour' where id=job;
+ perform public.claim_metered_job(job);
+ perform pg_temp.check(not public.reconcile_expired_metered_job(job,'queued',now(),'stale'),
+   'queue reconciliation does not race a new claim');
+ perform pg_temp.check(not public.reconcile_expired_metered_job(job,'running',now()-interval '18 minutes','stale'),
+   'young running job is not stale');
+ update public.implementation_jobs set started_at=now()-interval '20 minutes' where id=job;
+ perform pg_temp.check(public.reconcile_expired_metered_job(job,'running',now()-interval '18 minutes','stale'),
+   'stale running job settles');
+ perform pg_temp.check(not public.reconcile_expired_metered_job(job,'running',now(),'stale'),
+   'stale reconciliation is idempotent');
+ b:=public.minute_balance(u);
+ perform pg_temp.check((b->>'reservedSeconds')::int=0 and (b->>'usedSeconds')::int=0,
+   'stale reconciliation releases reservation without a charge');
 end;
 $scenarios$;
 
