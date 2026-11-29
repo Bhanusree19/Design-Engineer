@@ -402,9 +402,9 @@ export interface Branch {
   name: string;
 }
 
-export function listBranches(owner: string, repo: string): Promise<{ branches: Branch[] }> {
+export function listBranches(owner: string, repo: string, branch?: string): Promise<{ branches: Branch[] }> {
   return request(
-    `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`
+    `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches${branch ? '?branch='+encodeURIComponent(branch) : ''}`
   );
 }
 

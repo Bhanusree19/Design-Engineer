@@ -654,9 +654,11 @@ export function useDesignEngineer() {
   // Keep the balance fresh while it matters.
   useEffect(() => {
     if (!user) return;
-    const fast = ['billing', 'plan', 'running'].includes(route.name);
-    const t = window.setInterval(() => void refreshBilling(), fast ? 5000 : 30000);
-    return () => window.clearInterval(t);
+    const refresh = () => { if (!document.hidden) void refreshBilling(); };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    const t = ['billing', 'plan'].includes(route.name) ? window.setInterval(refresh, 60000) : undefined;
+    return () => { if(t!==undefined)window.clearInterval(t); window.removeEventListener('focus',refresh); document.removeEventListener('visibilitychange',refresh); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.name, user]);
 
@@ -1029,10 +1031,20 @@ export function useDesignEngineer() {
     }
   }
 
+  const linkCache=useRef(new Map<string,{until:number;promise:Promise<LinkState>}>());
+  useEffect(()=>{linkCache.current.clear();},[user?.id,githubConnected]);
   async function linkState(repository: string, branch: string): Promise<LinkState> {
+    const key=JSON.stringify([user?.id,repository,branch]);
+    const existing=linkCache.current.get(key);
+    if(existing && existing.until>Date.now())return existing.promise;
+    const promise=fetchLinkState(repository,branch);
+    linkCache.current.set(key,{until:Date.now()+300000,promise});
+    return promise;
+  }
+  async function fetchLinkState(repository: string, branch: string): Promise<LinkState> {
     const [owner, repo] = repository.split('/');
     try {
-      const data = await authed(() => api.listBranches(owner, repo));
+      const data = await authed(() => api.listBranches(owner, repo, branch));
       return (data.branches || []).some((b) => b.name === branch) ? 'ok' : 'branch-not-found';
     } catch (err) {
       if (err instanceof api.ApiError) {

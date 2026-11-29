@@ -86,7 +86,7 @@ begin
 
  job:=pg_temp.build(u,proj,180,'failed',true);
  select billed_seconds into n from public.minute_reservations where job_id=job;
- perform pg_temp.check(n=190,'a failed 180 s build is charged 190 s');
+ perform pg_temp.check(n=0,'a failed 180 s build is charged zero seconds');
 
  job:=public.create_metered_job(u,proj,'[{"screen":"Home"}]'::jsonb,repeat('x',40));
  perform public.claim_metered_job(job);

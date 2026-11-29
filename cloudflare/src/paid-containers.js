@@ -41,7 +41,7 @@ export class DesignEngineerContainer extends Container {
 }
 export class DesignEngineerJobContainer extends Container {
   defaultPort=4000;
-  sleepAfter='20m';
+  sleepAfter='18m';
   envVars={...backendEnv,DESIGN_ENGINEER_ROLE:'job'};
 }
 export function isAllowedRoute(path){

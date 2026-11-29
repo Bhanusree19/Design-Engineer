@@ -1744,9 +1744,10 @@ app.get('/api/repos/:owner/:repo/branches', async (req, res) => {
   try {
     const { owner, repo } = req.params;
 
+    const branch=typeof req.query.branch==='string'?req.query.branch:null;
     const r = await githubFetch(
       conn,
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches${branch?'/'+encodeURIComponent(branch):'?per_page=100'}`,
       { headers: { Accept: 'application/json' } }
     );
 
@@ -1759,8 +1760,10 @@ app.get('/api/repos/:owner/:repo/branches', async (req, res) => {
       });
     }
 
-    if (!Array.isArray(data)) {
-      return res.status(502).json({ error: 'Unexpected GitHub response', detail: data });
+    if(branch && r.status===404)return res.json({branches:[]});
+    if(branch && r.ok && data?.name===branch)return res.json({branches:[{name:data.name}]});
+    if (!r.ok || !Array.isArray(data)) {
+      return res.status(r.status===403?403:502).json({ error: 'Unexpected GitHub response' });
     }
 
     res.json({
@@ -2678,6 +2681,7 @@ app.post('/api/jobs',async(req,res)=>{
         error:'Your implementation minutes are exhausted. Upgrade or renew your plan.',
         code:'MINUTES_EXHAUSTED'
       });
+    if(/BUILD_LIMIT/.test(error?.message||''))return res.status(429).json({error:'Build limit reached. Finish active builds or retry later.',code:'BUILD_LIMIT'});
     console.error('[Design Engineer] Job submission failed:',error?.dbCode||error?.status||'database');
     return res.status(503).json({error:'Unable to queue implementation. Retry shortly.'});
   }
@@ -2700,6 +2704,10 @@ app.get('/api/jobs/:jobId',async(req,res)=>{
 // Internal endpoint is unreachable from the public Worker and enabled only
 // inside a Cloudflare per-job Container. No user JWT or provider key is passed
 // through the Queue or public API response.
+let jobDispatchActive=false;
+function exitIdleJob(){
+  if(process.env.DESIGN_ENGINEER_ROLE==='job') setTimeout(()=>process.exit(0),1000).unref();
+}
 app.post('/internal/jobs/execute',async(req,res)=>{
   if(process.env.DESIGN_ENGINEER_ROLE!=='job')
     return res.status(404).json({error:'Not found.'});
@@ -2711,10 +2719,13 @@ app.post('/internal/jobs/execute',async(req,res)=>{
     return res.status(403).json({error:'Forbidden.'});
   const jobId=req.body?.jobId;
   if(!validJobId(jobId))return res.status(400).json({error:'Invalid job.'});
+  // Duplicate delivery must not terminate an active execution.
+  if(jobDispatchActive)return res.status(503).json({error:'Job dispatch already in progress.'});
+  jobDispatchActive=true;
   try{
     // The claim and quota reservation are transactionally owned by Postgres.
     const job=await billing.claimJob(jobId);
-    if(!job)return res.status(200).json({accepted:false});
+    if(!job){res.status(200).json({accepted:false});exitIdleJob();return;}
     res.status(202).json({accepted:true,jobId});
     // Deliberately keep job execution asynchronous inside its OWN Container.
     // Status is durable in Supabase; no long-lived Worker request is required.
@@ -2731,7 +2742,7 @@ app.post('/internal/jobs/execute',async(req,res)=>{
           if(metered?.exhausted){
             stoppedForQuota=true;
             clearInterval(heartbeat);
-            await billing.finishJob(jobId,'failed',null,
+            await billing.finishJob(jobId,'failed',{errorCode:'OUT_OF_MINUTES'},
               'Implementation ran out of included minutes. Upgrade or renew.');
             // The isolated container exits, terminating remaining agent work.
             process.exit(1);
@@ -2745,7 +2756,7 @@ app.post('/internal/jobs/execute',async(req,res)=>{
             'Implementation stopped because usage metering was unavailable.').catch(()=>{});
           process.exit(1);
         }finally{metering=false;}
-      },5000);
+      },15000);
       try {
         const token=decryptText(job.encrypted_access_token);
         // node:http, not fetch: fetch gives up on any response slower than
@@ -2779,6 +2790,7 @@ app.post('/internal/jobs/execute',async(req,res)=>{
   }catch(error){
     console.error('[Design Engineer] Could not claim job:',error?.name||'error');
     if(!res.headersSent)res.status(503).json({error:'Job dispatcher unavailable.'});
+    exitIdleJob();
   }
 });
 
