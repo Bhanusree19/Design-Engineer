@@ -28,6 +28,7 @@ $b$;
 
 do $scenarios$
 declare u uuid:=gen_random_uuid(); proj uuid; proj2 uuid; job uuid; n int; used0 int; used1 int;
+ snapshot_job uuid; claim jsonb;
   r record; j record;
 begin
  insert into auth.users(id) values(u);
@@ -74,6 +75,18 @@ begin
  update public.projects set base_branch='main' where id=proj;
  select * into j from public.implementation_jobs where id=job;
  perform pg_temp.check(j.base_branch='develop','job keeps its branch after the project changes');
+
+ -- Claim returns the configuration captured at submission, including app context.
+ update public.projects set stack='react-js', repo_context='{"app":{"root":"apps/web"}}' where id=proj;
+ snapshot_job := public.create_metered_job(u,proj,'[{"screen":"Home"}]'::jsonb,repeat('x',40));
+ update public.projects set stack='react-native', repo_context='{"app":{"root":"apps/mobile"}}' where id=proj;
+ claim := public.claim_metered_job(snapshot_job);
+ perform pg_temp.check(claim->>'stack'='react-js' and
+   claim#>>'{repo_context,app,root}'='apps/web',
+   'claim returns the submitted stack and repository context');
+ perform pg_temp.check(public.claim_metered_job(snapshot_job) is null,'job cannot be claimed twice');
+ perform public.finish_metered_job(snapshot_job,'failed');
+
 
  -- 10 second server-start buffer on every started build
  select billed_seconds into n from public.minute_reservations where job_id=job;

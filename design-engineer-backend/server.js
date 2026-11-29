@@ -2209,14 +2209,13 @@ const FIDELITY_RESERVE_MS=90*1000;
 const FIDELITY_REPAIR_MIN_MS=Number(process.env.FIDELITY_REPAIR_MIN_MS)||5*60*1000;
 const FIDELITY_REPAIR_ROUNDS=Math.max(0,Math.min(3,Number(process.env.FIDELITY_REPAIR_ROUNDS??1)));
 
-async function implementScreensInBranch(conn, repository, baseBranch, screens, stack, selection, auth, repoCtx = null) {
+const { createOrRecoverPullRequest } = require('./services/pull-request');
+
+async function implementScreensInBranch(conn, repository, baseBranch, screens, stack, selection, auth, repoCtx, jobId) {
   const startedAt = Date.now();
   const jobBudgetMs = FIDELITY_JOB_BUDGET_MS;
   const screenNames = screens.map((screen) => screen.name);
-  const firstScreenName = screenNames[0] || 'screens';
-  const safeScreenName = sanitizeFileName(firstScreenName).toLowerCase();
-
-  const branchName = `implement/${safeScreenName}-screens-${Date.now()}`;
+  const branchName = 'implement/job-' + jobId;
 
   const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'design-engineer-'));
   const worktree = path.join(tempRoot, 'repository');
@@ -2372,20 +2371,17 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
 
     const [owner, repo] = getRepositoryParts(repository);
 
-    const pullRequest = await githubRequest(
-      conn,
+    const pullRequest = await createOrRecoverPullRequest(
+      (endpoint, options) => githubRequest(conn, endpoint, options),
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
       {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: `Implement ${screenNames.join(', ')}`,
-          head: branchName,
-          base: baseBranch,
-          body: `## Design Engineer implementation\n\nScreens:\n${screenNames
-            .map((screenName) => `- ${screenName}`)
-            .join('\n')}\n\n${selection.agent} implemented all selected screens together from the saved Figma design contexts, including navigation. See the README test steps in this branch before merging.${isAdmin(auth.user)?fidelity.report.toMarkdown(fidelityResult):''}`,
-        }),
+        owner,
+        title: `Implement ${screenNames.join(', ')}`,
+        head: branchName,
+        base: baseBranch,
+        body: `## Design Engineer implementation\n\nScreens:\n${screenNames
+          .map((screenName) => `- ${screenName}`)
+          .join('\n')}\n\n${selection.agent} implemented all selected screens together from the saved Figma design contexts, including navigation. See the README test steps in this branch before merging.${isAdmin(auth.user)?fidelity.report.toMarkdown(fidelityResult):''}`,
       }
     );
 
@@ -2722,6 +2718,7 @@ const { LIMITS, runBoundedJob } = require('./services/job-lifecycle');
 // inside a Cloudflare per-job Container. No user JWT or provider key is passed
 // through the Queue or public API response.
 let jobDispatchState='idle';
+let implementationHandoff;
 function exitIdleJob(){
   if(process.env.DESIGN_ENGINEER_ROLE==='job') setTimeout(()=>process.exit(0),1000).unref();
 }
@@ -2749,9 +2746,11 @@ app.post('/internal/jobs/execute',async(req,res)=>{
     void runBoundedJob({
       execute:async()=>{
         const token=decryptText(job.encrypted_access_token);
+        const proof=crypto.randomBytes(32).toString('hex');
+        implementationHandoff={job,proof};
         const result=await postLocalJson('http://127.0.0.1:'+PORT+'/api/screens/implement',{
-          headers:{'Authorization':'Bearer '+token,'x-design-engineer-gateway':expected},
-          body:{projectId:job.project_id,screens:job.screens},
+          headers:{'Authorization':'Bearer '+token,'x-design-engineer-gateway':expected,
+            'x-design-engineer-build-proof':proof},
           timeoutMs:LIMITS.executionMs+LIMITS.settlementMs
         });
         const body=result.body||{};
@@ -2790,45 +2789,28 @@ app.post('/api/screens/implement', async (req, res) => {
       error:'Metered implementations must run through Cloudflare job dispatch. The local API supports billing and checkout testing only.',
       code:'JOB_RUNTIME_REQUIRED'
     });
+  const handoff = implementationHandoff;
+  if (!handoff || req.get('x-design-engineer-build-proof') !== handoff.proof) {
+    return res.status(403).json({ error: 'Build authorization is missing.' });
+  }
+  implementationHandoff = undefined;
+  const job = handoff.job;
   const auth = await requireUser(req, res);
   if (!auth) return;
+  if (auth.user.id !== job.user_id) return res.status(403).json({ error: 'Build owner mismatch.' });
 
   const conn = await requireGithubConnection(auth, res);
   if (!conn) return;
 
-  const { projectId, screens } = req.body || {};
-
-  if (!projectId || !Array.isArray(screens) || screens.length === 0) {
-    return res
-      .status(400)
-      .json({ error: 'projectId, repository and screens[] are required' });
+  const { project_id: projectId, screens, repository, base_branch: baseBranch, stack } = job;
+  if (!validJobId(projectId) || !Array.isArray(screens) || screens.length === 0 ||
+      !repository || !baseBranch || !['react-js', 'react-native'].includes(stack)) {
+    return res.status(400).json({ error: 'Invalid build configuration. Submit a fresh build.' });
   }
 
   try {
-    const projectRows = await pgQuery('projects', {
-      token: auth.token,
-      query: `id=eq.${projectId}&select=*&limit=1`,
-    });
-    const project = Array.isArray(projectRows) ? projectRows[0] : null;
-
-    if (!project) {
-      return res.status(404).json({ error: 'Project not found.' });
-    }
-
-    const repository = project.repository;
-    const baseBranch = project.base_branch;
-    if (project.stack !== 'react-js' && project.stack !== 'react-native') {
-      return res.status(400).json({ error: 'Choose a technology stack for this project before implementation.' });
-    }
-    const stack = project.stack;
-    const selection = validateSelection({agent:project.coding_agent,
-      provider:project.model_provider,model:project.model_id});
-
-    if (!repository || !baseBranch) {
-      return res
-        .status(400)
-        .json({ error: 'This project has no repository/branch selected yet. Fetch screens first.' });
-    }
+    const selection = validateSelection({agent:job.coding_agent,
+      provider:job.model_provider,model:job.model_id});
 
     const screenNames = screens
       .filter((screen) => screen && typeof screen === 'object')
@@ -2882,13 +2864,14 @@ app.post('/api/screens/implement', async (req, res) => {
       stack,
       selection,
       auth,
-      project.repo_context
+      job.repo_context,
+      job.id
     );
 
     res.json({ success: true, implementations: [implementation] });
   } catch (error) {
     const code = jobErrors.classify(error);
-    console.error('[Design Engineer] Failed to implement screens:', code, error);
+    console.error('[Design Engineer] Failed to implement screens:', job.id, code);
     res.status(500).json({ error: jobErrors.messageFor(code), code });
   }
 });

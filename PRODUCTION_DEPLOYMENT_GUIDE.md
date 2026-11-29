@@ -18,13 +18,16 @@ select to_regprocedure('public.fail_stale_metered_job(uuid,text)');
 
 ## SQL Editor order
 
-For an empty Supabase project, paste and run `design-engineer-backend/supabase/schema.sql`. It embeds migration 016. For an existing database already at 014, run `015_cost_and_fair_billing.sql` with no active reservations, then `016_guard_stale_reconciliation.sql`. If 015 has already been applied, run 016 only. Bring any older installations through their missing historical migrations in numerical order first.
+For an empty Supabase project, paste and run `design-engineer-backend/supabase/schema.sql`. It embeds the numbered migrations through 017. For an existing database already at 014, run `015_cost_and_fair_billing.sql` with no active reservations, then `016_guard_stale_reconciliation.sql`, then `017_snapshot_build_execution.sql`. For an existing database at 015 or 016, start with its first missing migration. Drain queued and running builds before applying 017 and deploying the matching backend, because old job records lack the execution snapshot. Bring any older installations through their missing historical migrations in numerical order first.
 
 ```sql
 select to_regprocedure('public.reconcile_expired_metered_job(uuid,text,timestamp with time zone,text)');
 select has_function_privilege('authenticated',
   'public.reconcile_expired_metered_job(uuid,text,timestamptz,text)', 'EXECUTE');
 select slug, build_minutes from public.plans order by slug;
+select column_name from information_schema.columns
+where table_schema = 'public' and table_name = 'implementation_jobs'
+  and column_name in ('execution_stack', 'execution_repo_context');
 ```
 
 The privilege check should return false. Verify the expected Free, Plus, and Studio allowances of 40, 120, and 200 minutes. To review historic charges without changing balances, run `report_charged_failed_jobs.sql`. A diagnostic result is not a refund instruction.
@@ -43,6 +46,6 @@ From `cloudflare`, run `npm ci`, `npm test`, and `npm run check:deploy` with a r
 - Read the build's `minute_reservations` entry before and after settlement. Confirm failed builds finish with zero billed seconds and release the reservation. Check quota exhaustion separately and verify successful charges are capped at the reservation.
 - Run duplicate delivery checks and simulate a temporary database outage in staging. Confirm no duplicate PR, no unexpected reconciliation of a newly claimed build, and bounded container lifetime. A PR created immediately before persistence failure currently requires manual investigation using the build UUID.
 - Verify sign-in, Razorpay capture, renewal and cancellation with sandbox subscriptions and check normal and administrator fidelity access.
-- If staging regresses, restore the previous Worker and matching image. Leave migration 016 in place because it only adds a service-role function. Do not roll a pre-015 backend back onto changed settlement semantics without a coordinated billing recovery plan.
+- If staging regresses, restore the previous Worker and matching image. Leave migrations 016 and 017 in place. Their additions are compatible with the prior backend. Do not roll a pre-015 backend back onto changed settlement semantics without a coordinated billing recovery plan.
 
 Production monitoring, R2 backfill, separate Codex authentication, and representative Cloudflare memory and runtime benchmarks require additional implementation and staging verification.

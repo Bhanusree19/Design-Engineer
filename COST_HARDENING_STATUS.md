@@ -15,3 +15,10 @@ Migration 016 adds the state check without altering the original settlement proc
 The shared API container still handles most operations. Worker migration, durable OAuth, Codex sign-in image isolation, R2, cancellation, durable submission idempotency, abuse controls, and production benchmarks remain open.
 
 The queue now checks job status before obtaining a job container stub. It acknowledges active and terminal duplicates and retries when status is unavailable. The main queue retries five times. The dead-letter consumer retries reconciliation three times and releases holds only for jobs still queued. GitHub reconnection clears cached branch errors, and the browser tests exercise the current Figma canvas selection flow.
+
+
+## Execution configuration and GitHub delivery
+
+Migration 017 captures the stack and repository context alongside the existing repository, branch, and model snapshots. The dedicated build container uses those saved values and verifies the claimed job owner through a single-use internal handoff. Screen content remains mutable until execution reads it.
+
+Implementation branches use the job UUID. An ambiguous GitHub create response triggers a lookup for the same head and base before the request is treated as failed. This handles a lost GitHub response while the build process is alive. Recovery after database settlement failure or container loss still requires a durable reconciliation mechanism.
