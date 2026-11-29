@@ -155,7 +155,7 @@ async function routeInternal(request,env,apiContainer=(binding)=>
     return jsonError('Backend is starting or unavailable. Retry shortly.',503,'CONTAINER_UNAVAILABLE');
   }
 }
-export async function consume(batch,env,jobContainer=(binding,id)=>getContainer(binding,id)){
+export async function consume(batch,env,jobContainer=(binding,id)=>getContainer(binding,id),fetchImpl=fetch){
   for(const message of batch.messages){
     const jobId=message.body?.jobId;
     if(!JOB_ID.test(jobId||'')){
@@ -167,6 +167,21 @@ export async function consume(batch,env,jobContainer=(binding,id)=>getContainer(
       continue;
     }
     try {
+      const lookup=new URL('/rest/v1/implementation_jobs',env.SUPABASE_URL);
+      lookup.searchParams.set('id','eq.'+jobId);
+      lookup.searchParams.set('select','status');
+      const key=env.SUPABASE_SERVICE_ROLE_KEY;
+      const existing=await fetchImpl(lookup,{
+        headers:{apikey:key,Authorization:'Bearer '+key},
+        signal:AbortSignal.timeout(10000)
+      });
+      if(!existing.ok)throw new Error('Job status unavailable');
+      const [record]=await existing.json();
+      // The database claim remains authoritative for concurrent deliveries.
+      if(record?.status!=='queued'){
+        message.ack();
+        continue;
+      }
       // Unique Durable Object ID -> isolated Cloudflare Container instance.
       // Each message starts its OWN container; no global running-job lock.
       const url=new URL('/internal/jobs/execute',env.BACKEND_URL);
@@ -227,8 +242,37 @@ export async function reconcileStaleJobs(env,fetchImpl=fetch,
     }
   }
 }
+export async function reconcileDeadLetters(batch,env,fetchImpl=fetch){
+  for(const message of batch.messages){
+    const jobId=message.body?.jobId;
+    if(!JOB_ID.test(jobId||'')){
+      message.ack();
+      continue;
+    }
+    const key=env.SUPABASE_SERVICE_ROLE_KEY;
+    try{
+      if(!key||!env.SUPABASE_URL)throw new Error('Missing reconciliation configuration');
+      const response=await fetchImpl(new URL('/rest/v1/rpc/reconcile_expired_metered_job',env.SUPABASE_URL),{
+        method:'POST',
+        headers:{apikey:key,Authorization:'Bearer '+key,'Content-Type':'application/json'},
+        signal:AbortSignal.timeout(10000),
+        body:JSON.stringify({p_job:jobId,p_expected_status:'queued',p_cutoff:new Date().toISOString(),
+          p_error:'Job dispatch retries were exhausted. Please approve again.'})
+      });
+      if(!response.ok)throw new Error('Dead letter reconciliation failed');
+      message.ack();
+    }catch{
+      console.warn('[Design Engineer] Dead letter reconciliation failed',jobId);
+      message.retry({delaySeconds:60});
+    }
+  }
+}
+
 export default {
   fetch(request,env){return route(request,env)},
-  queue(batch,env){return consume(batch,env)},
+  queue(batch,env){
+    return batch.queue==='design-engineer-v05-jobs-dlq'
+      ?reconcileDeadLetters(batch,env):consume(batch,env);
+  },
   scheduled(controller,env,ctx){ctx.waitUntil(reconcileStaleJobs(env))}
 };

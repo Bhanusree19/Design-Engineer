@@ -131,3 +131,36 @@ test('emergency pause rejects submissions and defers dispatch without opening co
   }]},paused,()=>{throw Error('Unexpected job container access')});
   assert.deepEqual(delays,[30]);
 });
+
+test('dead letters release only queued reservations and retry a failed reconciliation',async()=>{
+  const jobId='10000000-0000-0000-0000-000000000001';
+  let acks=0;
+  const retries=[];
+  const batch={messages:[{
+    body:{jobId},ack(){acks++},retry({delaySeconds}){retries.push(delaySeconds)},
+  }]};
+  await worker.reconcileDeadLetters(batch,env,async(input,options)=>{
+    assert.equal(new URL(input).pathname,'/rest/v1/rpc/reconcile_expired_metered_job');
+    const body=JSON.parse(options.body);
+    assert.equal(body.p_job,jobId);
+    assert.equal(body.p_expected_status,'queued');
+    return Response.json(false);
+  });
+  await worker.reconcileDeadLetters(batch,env,async()=>new Response(null,{status:503}));
+  assert.equal(acks,1);
+  assert.deepEqual(retries,[60]);
+});
+
+test('duplicate delivery for an active or completed job avoids container startup',async()=>{
+  for(const status of ['running','completed','failed']){
+    let acks=0;
+    const jobId='10000000-0000-0000-0000-000000000001';
+    await worker.consume({messages:[{
+      body:{jobId},ack(){acks++},retry(){assert.fail('Unexpected retry')},
+    }]},env,()=>{assert.fail('Unexpected container startup')},async(url)=>{
+      assert.equal(url.searchParams.get('id'),'eq.'+jobId);
+      return Response.json([{status}]);
+    });
+    assert.equal(acks,1);
+  }
+});

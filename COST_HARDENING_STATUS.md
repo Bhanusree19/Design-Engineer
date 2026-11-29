@@ -13,3 +13,5 @@ The dedicated job process allows up to 15 seconds to claim, 15 minutes to execut
 Migration 016 adds the state check without altering the original settlement procedure. The historical failed-charge report is read-only. If GitHub created a PR and Supabase did not persist it, automated PR recovery remains pending. Settlement still lacks subscription-period attribution.
 
 The shared API container still handles most operations. Worker migration, durable OAuth, Codex sign-in image isolation, R2, cancellation, durable submission idempotency, abuse controls, and production benchmarks remain open.
+
+The queue now checks job status before obtaining a job container stub. It acknowledges active and terminal duplicates and retries when status is unavailable. The main queue retries five times. The dead-letter consumer retries reconciliation three times and releases holds only for jobs still queued. GitHub reconnection clears cached branch errors, and the browser tests exercise the current Figma canvas selection flow.

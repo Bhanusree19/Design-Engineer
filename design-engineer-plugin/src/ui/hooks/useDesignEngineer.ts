@@ -1039,6 +1039,11 @@ export function useDesignEngineer() {
     if(existing && existing.until>Date.now())return existing.promise;
     const promise=fetchLinkState(repository,branch);
     linkCache.current.set(key,{until:Date.now()+300000,promise});
+    void promise.then((state) => {
+      if ((state === 'unknown' || state === 'github') && linkCache.current.get(key)?.promise === promise) {
+        linkCache.current.delete(key);
+      }
+    });
     return promise;
   }
   async function fetchLinkState(repository: string, branch: string): Promise<LinkState> {
@@ -1148,6 +1153,8 @@ export function useDesignEngineer() {
           if (status.connected) {
             stopAuthPoll();
             setBusy(null);
+            linkCache.current.clear();
+            setRepos(null);
             setGithubConnected(true);
             githubConnectedRef.current = true;
             setGithubUser(status.githubUser || null);
@@ -1194,6 +1201,7 @@ export function useDesignEngineer() {
   async function disconnectGithub() {
     try {
       await authed(() => api.githubDisconnect());
+      linkCache.current.clear();
       setGithubConnected(false);
       githubConnectedRef.current = false;
       setGithubUser(null);
@@ -1318,6 +1326,7 @@ export function useDesignEngineer() {
   }
 
   async function finishLink() {
+    linkCache.current.clear();
     const flow = linkFlowRef.current;
     const p = projectRef.current;
     setLinkFlow(null);
