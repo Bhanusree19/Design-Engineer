@@ -4,7 +4,9 @@ import {readFileSync} from 'node:fs';
 
 // Exercise the Worker route in Node without loading Cloudflare-only imports.
 // This checks actual Response headers and prevents regressions in job dispatch.
+const edgeSource=readFileSync(new URL('../src/edge-reads.js',import.meta.url),'utf8');
 const source=readFileSync(new URL('../src/paid-containers.js',import.meta.url),'utf8')
+  .replace("import { edgeRead } from './edge-reads.js';",edgeSource)
   .replace("import { Container, getContainer } from '@cloudflare/containers';",
     "class Container {}; const getContainer=()=>{throw Error('Unexpected container access')};")
   .replace("import { env as secrets } from 'cloudflare:workers';","const secrets={};");

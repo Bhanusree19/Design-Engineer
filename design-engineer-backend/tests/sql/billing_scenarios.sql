@@ -38,7 +38,7 @@ begin
  perform public.claim_metered_job(job);
  update public.minute_reservations set started_at=now()-interval '125 seconds' where job_id=job;
  m:=public.meter_job_seconds(job);
- perform pg_temp.check((m->>'billedSeconds')::int=125,'metering bills elapsed seconds');
+ perform pg_temp.check((m->>'elapsedSeconds')::int=125 and (m->>'billedSeconds')::int=0,'metering tracks elapsed seconds without charging');
  perform public.finish_metered_job(job,'completed','{}'::jsonb,null);
  b:=public.minute_balance(u);
  perform pg_temp.check((b->>'usedSeconds')::int=135 and (b->>'reservedSeconds')::int=0,
@@ -47,11 +47,11 @@ begin
  -- 3. First Plus purchase
  perform pg_temp.check(pg_temp.pay(u,'plus','order_A'),'Plus payment granted');
  b:=public.minute_balance(u);
- perform pg_temp.check(b->>'plan'='plus' and (b->>'allowanceSeconds')::int=6000
-   and (b->>'usedSeconds')::int=0,'Plus gives 100 minutes');
+ perform pg_temp.check(b->>'plan'='plus' and (b->>'allowanceSeconds')::int=7200
+   and (b->>'usedSeconds')::int=0,'Plus gives 120 minutes');
  perform pg_temp.check(public.grant_verified_payment('order_A','pay_order_A','sig'),
    'repeat grant (webhook + callback) is idempotent');
- perform pg_temp.check((public.minute_balance(u)->>'allowanceSeconds')::int=6000,
+ perform pg_temp.check((public.minute_balance(u)->>'allowanceSeconds')::int=7200,
    'repeat grant adds no minutes');
 
  -- 4. Early renewal keeps unused minutes and days
@@ -61,21 +61,21 @@ begin
  b:=public.minute_balance(u);
  select expires_at into v_exp2 from public.user_subscriptions where user_id=u;
  perform pg_temp.check(v_exp2=v_exp+interval '30 days','early renewal extends from current end date');
- perform pg_temp.check((b->>'carryoverSeconds')::int=5000 and (b->>'allowanceSeconds')::int=11000
-   and (b->>'remainingSeconds')::int=11000,'unused 5000 s carried into the renewed period');
+ perform pg_temp.check((b->>'carryoverSeconds')::int=6200 and (b->>'allowanceSeconds')::int=13400
+   and (b->>'remainingSeconds')::int=13400,'unused 6200 s carried into the renewed period');
 
  -- 5. Live plan edits still apply to the plan part of the allowance
- update public.plans set build_minutes=120 where slug='plus';
- perform pg_temp.check((public.minute_balance(u)->>'allowanceSeconds')::int=12200,
+ update public.plans set build_minutes=140 where slug='plus';
+ perform pg_temp.check((public.minute_balance(u)->>'allowanceSeconds')::int=14600,
    'admin edit of build_minutes applies immediately');
- update public.plans set build_minutes=100 where slug='plus';
+ update public.plans set build_minutes=120 where slug='plus';
 
  -- 6. Upgrade to Studio while active
  update public.minute_wallets set paid_used_seconds=2000 where user_id=u;
  perform pg_temp.check(pg_temp.pay(u,'studio','order_C'),'Studio upgrade granted');
  b:=public.minute_balance(u);
- perform pg_temp.check(b->>'plan'='studio' and (b->>'carryoverSeconds')::int=9000
-   and (b->>'allowanceSeconds')::int=21000,'upgrade carries 9000 s on top of 200 minutes');
+ perform pg_temp.check(b->>'plan'='studio' and (b->>'carryoverSeconds')::int=11400
+   and (b->>'allowanceSeconds')::int=23400,'upgrade carries 11400 s on top of 200 minutes');
 
  -- 7. Refunds
  perform pg_temp.check(not public.revoke_refunded_payment('order_C','pay_order_C',100),
@@ -95,7 +95,7 @@ begin
  -- 8. Purchase after lapse starts clean (no carry-over)
  perform pg_temp.check(pg_temp.pay(u,'plus','order_D'),'Plus after lapse granted');
  b:=public.minute_balance(u);
- perform pg_temp.check((b->>'carryoverSeconds')::int=0 and (b->>'allowanceSeconds')::int=6000,
+ perform pg_temp.check((b->>'carryoverSeconds')::int=0 and (b->>'allowanceSeconds')::int=7200,
    'purchase after lapse has no carry-over');
 
  -- 9. Usage history

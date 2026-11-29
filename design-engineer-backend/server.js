@@ -2268,10 +2268,14 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
     await fs.promises.mkdir(home,{recursive:true,mode:0o700});
     const agentEnv={};
     let directConnection=null;
+    let originalCodexCredential=null;
+    let originalCodexAuth=null;
     if (selection.agent === 'codex') {
       const legacy=await findCodexAccount(auth.user.id,auth.token);
       if (!legacy?.credential_reference) throw new Error('Codex account must be connected first.');
       const data=JSON.parse(decryptText(legacy.credential_reference));
+      originalCodexCredential=legacy.credential_reference;
+      originalCodexAuth=data.authJson;
       const codexDir=path.join(home,'.codex');
       await fs.promises.mkdir(codexDir,{recursive:true,mode:0o700});
       if(data.authJson)await fs.promises.writeFile(path.join(codexDir,'auth.json'),data.authJson,{mode:0o600});
@@ -2322,6 +2326,17 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
       fidelityResult={status:'unavailable',reason:'the fidelity check hit an internal error',target:fidelity.target(),rounds:[]};
     }
 
+    // Persist rotated Codex credentials only if the saved credential has not
+    // changed since this job started (another login/build may have replaced it).
+    if(originalCodexCredential && originalCodexAuth){
+      try{
+        const updated=readCodexAuthFile(path.join(home,'.codex'));
+        if(updated && updated!==originalCodexAuth && parseCodexUser(updated).userId===parseCodexUser(originalCodexAuth).userId){
+          const old=JSON.parse(decryptText(originalCodexCredential));
+          await pgQuery('codex_accounts',{token:auth.token,method:'PATCH',query:'user_id=eq.'+encodeURIComponent(auth.user.id)+'&credential_reference=eq.'+encodeURIComponent(originalCodexCredential),body:{credential_reference:encryptText(JSON.stringify({...old,authJson:updated})),updated_at:new Date().toISOString()}});
+        }
+      }catch{console.warn('[Design Engineer] Codex credential refresh could not be saved');}
+    }
     // Replace repository control metadata with the original root-owned copy.
     // Only generated source changes are carried forward to the Git operations.
     await fs.promises.rm(path.join(worktree,'.git'),{recursive:true,force:true});

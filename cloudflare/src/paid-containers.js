@@ -3,6 +3,7 @@
 // Billing secrets and monthly plan IDs are forwarded only inside the backend container.
 import { Container, getContainer } from '@cloudflare/containers';
 import { env as secrets } from 'cloudflare:workers';
+import { edgeRead } from './edge-reads.js';
 
 const PRIVATE_ENV_KEYS=[
   'SUPABASE_URL','SUPABASE_PUBLISHABLE_KEY','SUPABASE_SERVICE_ROLE_KEY',
@@ -104,6 +105,8 @@ async function routeInternal(request,env,apiContainer=(binding)=>
   if(missing.length)return jsonError(
     'Cloudflare container secrets missing: '+missing.join(', '),503,'CLOUDFLARE_CONFIG_MISSING');
   try{
+    const direct=await edgeRead(request,env);
+    if(direct)return direct;
     const container=apiContainer(env.BACKEND_CONTAINER);
     if(url.pathname==='/api/screens/implement'&&request.method==='POST'){
       if(!env.JOBS_QUEUE)return jsonError('Job queue is unavailable.',503,'QUEUE_UNAVAILABLE');
