@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import * as api from '../../api/client';
 import { AppHeader, BackHeader, Body, Footer, Messages, Sheet, SyncIcon, WaitRow } from '../components/Chrome';
-import { Clock, Github, Logout, Model, More, Plus, Swap } from '../components/Icons';
+import { Alert, Clock, Github, Logout, Model, More, Plus, Swap } from '../components/Icons';
 import {
   agentDetail,
   agentLabel,
@@ -32,17 +32,50 @@ function renewDate(iso: string | null) {
   return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year:'numeric' });
 }
 
+function shortDate(iso: string | null | undefined) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return null;
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+
+/** Within 3 days of a reset, says so once per period (until dismissed). */
+export function ResetReminder({ state }: Props) {
+  const b = state.billing;
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const u = b?.usage;
+  if (!u?.resetsAt || dismissed === u.resetsAt) return null;
+  const at = Date.parse(u.resetsAt);
+  const left = Math.floor(Math.max(0, u.remainingSeconds) / 60);
+  if (isNaN(at) || at < state.now || at - state.now > 3 * 86400000 || left < 10) return null;
+  const free = u.plan === 'free';
+  if (!free && b?.renewal?.autoRenew) return null;
+  const when = shortDate(u.resetsAt);
+  return (
+    <div className="banner warn" role="status">
+      <Clock className="ico" />
+      <p>
+        {free
+          ? <>Your Free minutes reset on <b>{when}</b>. You have {left} minutes left this month, and they don't carry over.</>
+          : <>Your {u.planName} plan ends on <b>{when}</b>. Renew before then to keep your {left} unused minutes.</>}
+      </p>
+      <button type="button" className="link" onClick={() => setDismissed(u.resetsAt || null)}>Dismiss</button>
+    </div>
+  );
+}
+
 export function MinuteBar({ state, actions }: Props) {
   const b = state.billing;
   if (!b) return null;
   const left = minutesLeft(b);
   const renews = renewDate(b.usage.expiresAt);
   const free = b.usage.plan === 'free';
+  const resets = shortDate(b.usage.resetsAt);
   return (
     <div className="minibar">
       <Clock className="ico muted" />
       <span>
-        <b>{free ? 'Free plan' : b.usage.planName}</b> · {left} min left{!free && renews ? ` · ${b.renewal?.autoRenew ? 'renews' : 'ends'} ${renews}` : ''}
+        <b>{free ? 'Free plan' : b.usage.planName}</b> · {left} min left{free && resets ? ` · resets ${resets}` : ''}{!free && renews ? ` · ${b.renewal?.autoRenew ? 'renews' : 'ends'} ${renews}` : ''}
       </span>
       <button type="button" className="link" onClick={() => void actions.openBilling()}>{free ? 'Upgrade' : 'Manage'}</button>
     </div>
@@ -140,6 +173,7 @@ export function Home({ state, actions }: Props) {
             <div className="grow" />
           </>
         )}
+        <ResetReminder state={state} actions={actions} />
         <MinuteBar state={state} actions={actions} />
       </Body>
       {list.length === 0 && (
@@ -184,6 +218,10 @@ function AccountSheet({ state, actions }: Props) {
           <span className="tx"><b>Plans and minutes</b><span>{state.billing ? `${state.billing.usage.planName} · ${left} min left` : 'Build minutes and plans'}</span></span>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => { actions.setSheet(null); void actions.openBilling(); }}>Open</button>
         </div>
+        <button type="button" className="slink as-button" onClick={() => { actions.setSheet(null); void actions.openReport(null); }}>
+          <Alert className="ico" />
+          <span className="tx"><b>Report a problem</b><span>Tell us what went wrong, with the build it happened in</span></span>
+        </button>
         <button type="button" className="slink as-button" onClick={actions.switchGoogleAccount}>
           <Swap className="ico" />
           <span className="tx"><b>Use another Google account</b><span>Signs out here, then opens Google</span></span>
@@ -272,11 +310,12 @@ export function Billing({ state, actions }: Props) {
             <div className="meter-row">
               <span><b>{leftMin} min</b> left of {allowanceMin}</span>
               {renews && u?.plan !== 'free' && <span>{renewal?.autoRenew ? 'Renews' : 'Ends'} {renews}</span>}
+              {u?.plan === 'free' && u.resetsAt && <span>Resets {renewDate(u.resetsAt)}</span>}
             </div>
             {expired && <p className="lede" role="status">Your {b?.membership?.previousPlan === 'studio' ? 'Studio' : 'Plus'} plan ended on {renewDate(b?.membership?.periodEnd || null)}. You are now on Free. Upgrade to restore paid benefits.</p>}
             {u?.plan === 'studio' && <p className="lede" role="status">You are already on Studio, our highest plan. No upgrade or additional payment is required.</p>}
             {u?.plan === 'plus' && <p className="lede">You are on Plus. Upgrade to Studio for the next tier.</p>}
-            {u?.plan === 'free' && !expired && <p className="lede">You are on Free. Choose Plus or Studio to upgrade.</p>}
+            {u?.plan === 'free' && !expired && <p className="lede">You are on Free: 40 build minutes every month, reset on the day you signed up. Choose Plus or Studio for more.</p>}
             {activePaid && renews && <p className="lede small">{renewal?.autoRenew ? 'Next automatic renewal' : 'Current paid period ends'}: {renews}</p>}
             {activePaid && renewal?.cancelAtPeriodEnd && <p className="lede" role="status">Auto-renewal is cancelled. Your paid benefits continue until {renews || 'the end of your paid period'}.</p>}
             {renewal?.status === 'created' || renewal?.status === 'authenticated' ? <p className="lede" role="status">Subscription authorization pending. Your upgrade starts after a captured payment is verified.</p> : null}

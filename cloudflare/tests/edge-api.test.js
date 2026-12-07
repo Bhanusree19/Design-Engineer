@@ -175,3 +175,40 @@ test('build submissions use the stricter limiter',async()=>{
   const res=await worker.route(new Request('https://w.example/api/screens/implement',{method:'POST',body:'{}',headers:{authorization:'Bearer t'}}),e,noContainer);
   assert.equal(res.status,429);assert.deepEqual(used,['build']);
 });
+
+test('reset reminders: none without email settings; one email per due account with it', async () => {
+  const {calls,fetchImpl}=fakeDb([]);
+  const {sendResetReminders}=await import('../src/edge-reads.js');
+  const db={db:async()=>assert.fail('nothing claimed without email settings')};
+  assert.deepEqual(await sendResetReminders(env,db,fetchImpl),{sent:0,skipped:'email not configured'});
+  const sentMail=[];
+  const mail=async(url,init)=>{sentMail.push({url,body:JSON.parse(init.body),auth:init.headers.authorization});return Response.json({id:'e1'});};
+  const due=[{email:'a@example.com',plan:'free',planName:'Free',resetsAt:'2026-12-10T06:30:00Z',remainingMinutes:32},
+    {email:'b@example.com',plan:'plus',planName:'Plus',resetsAt:'2026-12-09T06:30:00Z',remainingMinutes:80}];
+  const out=await sendResetReminders({...env,RESEND_API_KEY:'re_x',REMINDER_FROM:'Design Engineer <hi@example.com>'},{db:async(path)=>{assert.match(path,/claim_minute_reminders/);return due;}},mail);
+  assert.deepEqual(out,{sent:2,due:2});
+  assert.equal(sentMail[0].url,'https://api.resend.com/emails');
+  assert.equal(sentMail[0].auth,'Bearer re_x');
+  assert.match(sentMail[0].body.subject,/Free build minutes reset on 10 December/);
+  assert.match(sentMail[0].body.text,/32 Free build minutes left/);
+  assert.match(sentMail[1].body.subject,/Plus plan ends on 9 December/);
+  assert.equal(calls.length,0);
+});
+
+test('report a problem: saved with the build ID; empty or foreign reports refused', async () => {
+  const {calls,fetchImpl}=fakeDb([[/rpc\/submit_problem_report/,(c)=>{
+    const b=JSON.parse(c.body);return b.p_job==='77777777-7777-7777-7777-777777777777'?new Response('{"code":"P0001"}',{status:400}):Response.json('r1');}]]);
+  const post=(body)=>edgeRead(req('/api/support/report',{method:'POST',body:JSON.stringify(body),headers:{'content-type':'application/json'}}),env,fetchImpl);
+  const ok=await post({jobId:jid,message:'  Blank screen after build  ',version:'2.4.0'});
+  assert.equal(ok.status,201);
+  assert.deepEqual(await ok.json(),{id:'r1',status:'received'});
+  assert.deepEqual(JSON.parse(calls.find(c=>c.url.includes('submit_problem_report')).body),
+    {p_user:uid,p_job:jid,p_message:'Blank screen after build',p_version:'2.4.0'});
+  assert.equal((await post({message:'   '})).status,400);
+  assert.equal((await post({jobId:'77777777-7777-7777-7777-777777777777',message:'x'})).status,429);
+});
+
+test('only admins can list problem reports', async () => {
+  const {fetchImpl}=fakeDb([[/problem_reports\?/,Response.json([{id:'r1',message:'m'}])]]);
+  assert.equal((await edgeRead(req('/api/admin/reports'),env,fetchImpl)).status,404);
+});

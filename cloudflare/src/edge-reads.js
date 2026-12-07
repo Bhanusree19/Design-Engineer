@@ -98,6 +98,8 @@ const READS=[
   ['GET',/^\/api\/account\/model$/,'accountModel'],
   ['GET',/^\/api\/models\/connections$/,'connections'],
   ['GET',/^\/api\/admin\/stats$/,'adminStats'],
+  ['POST',/^\/api\/support\/report$/,'report'],
+  ['GET',/^\/api\/admin\/reports$/,'adminReports'],
 ];
 
 /** Returns a Response for edge-handled routes, or null to use the API container.
@@ -237,6 +239,26 @@ export async function edgeRead(request,env,fetchImpl=fetch,{stopJob}={}){
       const rows=await db.db('model_connections?user_id=eq.'+uid+'&select=provider,status,updated_at');
       return respond({connections:(rows||[]).map(r=>({provider:r.provider,status:r.status,updatedAt:r.updated_at||null}))});
     }
+    case 'report':{
+      let body={};try{body=await request.json();}catch{body={};}
+      const message=typeof body.message==='string'?body.message.trim():'';
+      if(!message)return respond({error:'Describe the problem first.',code:'REPORT_EMPTY'},400);
+      if(message.length>2000)return respond({error:'Keep the description under 2,000 characters.',code:'REPORT_TOO_LONG'},400);
+      const jobId=typeof body.jobId==='string'&&UUID.test(body.jobId)?body.jobId:null;
+      const version=typeof body.version==='string'?body.version.slice(0,40):null;
+      try{
+        const id=await db.db('rpc/submit_problem_report',{p_user:user.id,p_job:jobId,p_message:message,p_version:version});
+        return respond({id,status:'received'},201);
+      }catch{
+        // The RPC raises JOB_NOT_FOUND or REPORT_LIMIT; PostgREST turns both into a 400.
+        return respond({error:'Could not send the report. You can send up to 5 an hour, about your own builds.',code:'REPORT_REFUSED'},429);
+      }
+    }
+    case 'adminReports':{
+      if(!admin)return respond({error:'Not found.'},404);
+      const rows=await db.db('problem_reports?status=eq.open&select=id,user_id,job_id,message,plugin_version,created_at&order=created_at.desc&limit=100');
+      return respond({reports:rows||[]});
+    }
     case 'adminStats':{
       if(!admin)return respond({error:'Not found.'},404);
       const days=Math.min(90,Math.max(1,Number(url.searchParams.get('days'))||1));
@@ -272,6 +294,7 @@ export async function dailyMaintenance(env,fetchImpl=fetch){
       summary.jobs++;
     }
   }catch(error){console.warn('[Design Engineer] Image clean-up incomplete',error?.message||'error');}
+  summary.reminders=await sendResetReminders(env,db,fetchImpl);
   try{
     const stats=await db.db('rpc/build_stats',{p_days:1});
     const finished=(stats?.completed||0)+(stats?.failed||0);
@@ -282,4 +305,31 @@ export async function dailyMaintenance(env,fetchImpl=fetch){
     }
   }catch{console.warn('[Design Engineer] Build stats unavailable');}
   return summary;
+}
+
+/* "Your minutes reset in 3 days" emails, sent through Resend when RESEND_API_KEY
+ * and REMINDER_FROM (a verified sender, e.g. "Design Engineer <hello@…>") are set.
+ * Without them nothing is claimed, so turning email on later still reminds
+ * everyone due. The plugin shows the same reminder in any case. */
+export async function sendResetReminders(env,db,fetchImpl=fetch){
+  if(!env.RESEND_API_KEY||!env.REMINDER_FROM)return {sent:0,skipped:'email not configured'};
+  let due=[];
+  try{due=await db.db('rpc/claim_minute_reminders',{p_days:3,p_limit:200})||[];}
+  catch{console.warn('[Design Engineer] Reminder lookup failed');return {sent:0};}
+  let sent=0;
+  for(const r of due){
+    const when=new Date(r.resetsAt).toLocaleDateString('en-IN',{day:'numeric',month:'long',timeZone:'Asia/Kolkata'});
+    const free=r.plan==='free';
+    const subject=free?`Your Free build minutes reset on ${when}`:`Your ${r.planName} plan ends on ${when}`;
+    const text=free
+      ?`You have ${r.remainingMinutes} Free build minutes left. They reset to 40 on ${when} and unused minutes don't carry over.\n\nOpen Design Engineer in Figma to use them.`
+      :`Your ${r.planName} plan ends on ${when} with ${r.remainingMinutes} unused build minutes. Renew before then to keep them.\n\nOpen Design Engineer in Figma and choose Plans and minutes.`;
+    try{
+      const res=await fetchImpl('https://api.resend.com/emails',{method:'POST',
+        headers:{authorization:'Bearer '+env.RESEND_API_KEY,'content-type':'application/json'},
+        body:JSON.stringify({from:env.REMINDER_FROM,to:[r.email],subject,text})});
+      if(res.ok)sent++;else console.warn('[Design Engineer] Reminder email refused',res.status);
+    }catch{console.warn('[Design Engineer] Reminder email failed');}
+  }
+  return {sent,due:due.length};
 }

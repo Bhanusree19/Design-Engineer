@@ -45,6 +45,8 @@ async function runFidelity({ worktree, scratch, screens, budgetMs = 7 * 60 * 100
     server = await app.serveStatic(built.root);
     const remaining = Math.max(30000, budgetMs - (Date.now() - started));
     const result = await checkScreens({ origin: server.origin, screens, manifest, budgetMs: remaining, log });
+    // Kept with the build so install and build times can be compared over time.
+    result.timings = { framework: built.framework, installMs: built.installMs ?? null, buildMs: built.buildMs ?? null, prepareMs: built.ms };
     log(`[fidelity] Score ${result.score} (${result.grade}) in ${Math.round((Date.now() - started) / 1000)} s`);
     return result;
   } catch (error) {

@@ -352,6 +352,7 @@ export function Result({ state, actions }: Props) {
         ) : null}
         <button type="button" className={modelFix ? 'btn btn-ghost' : 'btn btn-primary'} disabled={state.busy === 'starting'} onClick={() => void actions.tryAgain()}><Refresh />Try again</button>
         <button type="button" className="btn btn-ghost" onClick={actions.backToPlan}>{state.plan ? 'Back to plan' : 'Back to project'}</button>
+        <button type="button" className="btn btn-ghost" onClick={() => void actions.openReport(r.jobId)}>Report a problem</button>
       </Footer>
     </>
   );

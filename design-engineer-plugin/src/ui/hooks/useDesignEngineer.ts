@@ -40,7 +40,8 @@ export type RouteName =
   | 'plan'
   | 'running'
   | 'result'
-  | 'billing';
+  | 'billing'
+  | 'report';
 
 export interface Route {
   name: RouteName;
@@ -142,6 +143,7 @@ export function useDesignEngineer() {
   const [modelAvailable, setModelAvailable] = useState(true);
   const [connections, setConnections] = useState<api.SavedConnection[] | null>(null);
   const [billing, setBilling] = useState<api.BillingStatus | null>(null);
+  const figmaUserRef = useRef<string | null>(null);
   const [billingHistory, setBillingHistory] = useState<api.BillingHistory | null>(null);
   const [sheet, setSheet] = useState<null | { kind: 'account' } | { kind: 'link'; linkId: string } | { kind: 'project' } | { kind: 'target' }>(null);
 
@@ -401,6 +403,7 @@ export function useDesignEngineer() {
   useEffect(() => {
     const cleanup = onPluginMessage((msg) => {
       if (msg.type === 'saved-session') handlers.current.saved(msg.session || null);
+      if (msg.type === 'figma-user') figmaUserRef.current = typeof msg.id === 'string' ? msg.id : null;
       if (msg.type === 'prefs') {
         prefsRef.current = msg.prefs && typeof msg.prefs === 'object' ? msg.prefs : {};
         prefsLoaded.current = true;
@@ -609,6 +612,31 @@ export function useDesignEngineer() {
     } catch (err) {
       console.warn('[Design Engineer] Minutes unavailable', err);
       return null;
+    }
+  }
+
+  /** Opens the report form, about a given build or (by default) none. */
+  async function openReport(jobId: string | null = null) {
+    clearFeedback();
+    push({ name: 'report', params: { jobId } });
+    try {
+      setBillingHistory(await authed(() => api.billingHistory()));
+    } catch (err) {
+      console.warn('[Design Engineer] History unavailable', err);
+    }
+  }
+
+  async function sendReport(message: string, jobId: string | null) {
+    clearFeedback();
+    setBusy('report');
+    try {
+      const sent = await authed(() => api.reportProblem(message, jobId));
+      setBusy(null);
+      back();
+      setNotice(`Thanks, your report was sent. Reference ${sent.id.slice(0, 8).toUpperCase()}.`);
+    } catch (err) {
+      setBusy(null);
+      fail(describe(err, "Couldn't send the report."), err);
     }
   }
 
@@ -1572,7 +1600,7 @@ export function useDesignEngineer() {
         return;
       }
       const ready = await applyModelToProject(p);
-      const response = await authed(() => api.implementScreens(ready.id, list.map(({ screen }) => ({ screen }))));
+      const response = await authed(() => api.implementScreens(ready.id, list.map(({ screen }) => ({ screen })), figmaUserRef.current));
       const target = targetLink();
       const base: RunningJob = {
         jobId: 'jobId' in response ? response.jobId : `sync-${Date.now()}`,
@@ -1603,7 +1631,7 @@ export function useDesignEngineer() {
       resetTo([{ name: 'home' }, { name: 'project', params: { id: ready.id } }, { name: 'running' }]);
       startJobPolling(base);
     } catch (err) {
-      if (err instanceof api.ApiError && (err.status === 402 || err.code === 'MINUTES_EXHAUSTED' || err.code === 'MINUTES_TOO_LOW')) {
+      if (err instanceof api.ApiError && (err.status === 402 || err.code === 'MINUTES_EXHAUSTED' || err.code === 'MINUTES_TOO_LOW' || err.code === 'FREE_ALREADY_USED')) {
         setBusy(null);
         push({ name: 'billing' });
         setError(err.message);
@@ -1956,6 +1984,8 @@ export function useDesignEngineer() {
     preparePlan,
     startImplementation,
     cancelBuild,
+    openReport,
+    sendReport,
     tryAgain,
     backToPlan,
     backToProject,

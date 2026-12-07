@@ -12,6 +12,7 @@ import { ProjectPage } from './screens/Project';
 import { LinkBranch, LinkGithub, LinkReading, LinkRepo, LinkStack } from './screens/Link';
 import { ModelAgents, ModelConnect } from './screens/Model';
 import { Plan, Result, Running, SelectScreens } from './screens/Build';
+import { Report } from './screens/Report';
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -58,6 +59,7 @@ function DesignEngineerApp() {
       {name === 'home' && <Home {...props} />}
       {name === 'new-project' && <NewProject {...props} />}
       {name === 'billing' && <Billing {...props} />}
+      {name === 'report' && <Report {...props} />}
       {name === 'project' && <ProjectPage {...props} />}
       {name === 'link-github' && <LinkGithub {...props} />}
       {name === 'link-repo' && <LinkRepo {...props} />}

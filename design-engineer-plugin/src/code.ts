@@ -35,6 +35,15 @@ figma.showUI(
   }
 );
 
+function currentFigmaUserId(): string | null {
+  try {
+    const id = figma.currentUser && figma.currentUser.id;
+    return typeof id === 'string' && id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 // -----------------------------------------------------------------------------
 // TYPES
 // -----------------------------------------------------------------------------
@@ -231,6 +240,8 @@ figma.ui.onmessage = async (msg: any) => {
           type: 'saved-session',
           session,
         });
+        // The Figma login ID (never shown) ties Free minutes to one account.
+        figma.ui.postMessage({ type: 'figma-user', id: currentFigmaUserId() });
       } catch (error) {
         console.error('[Design Engineer] Failed to read saved session:', error);
         figma.ui.postMessage({ type: 'saved-session', session: null });

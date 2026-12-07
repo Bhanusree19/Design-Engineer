@@ -548,11 +548,12 @@ export function cancelImplementationJob(jobId: string): Promise<{ id: string; st
 }
 export function implementScreens(
   projectId: string,
-  screens: unknown[]
+  screens: unknown[],
+  figmaUser: string | null = null
 ): Promise<{ jobId: string; status: 'queued' } | { implementations: ImplementationResult[] }> {
   return request('/api/screens/implement', {
     method: 'POST',
-    body: JSON.stringify({ projectId, screens }),
+    body: JSON.stringify({ projectId, screens, ...(figmaUser ? { figmaUser } : {}) }),
   });
 }
 
@@ -575,6 +576,10 @@ export interface MinuteUsage {
   reservedSeconds: number;
   priceInr: number;
   expiresAt: string | null;
+  /** Start of the current period (Free: the monthly reset on the signup day). */
+  periodStart?: string | null;
+  /** When the minutes reset (Free) or the paid period renews or ends. */
+  resetsAt?: string | null;
 }
 export interface SubscriptionPlan {
   slug: 'free' | 'plus' | 'studio';
@@ -708,4 +713,9 @@ export interface SavedConnection {
 }
 export function listConnections(): Promise<{ connections: SavedConnection[] }> {
   return request('/api/models/connections');
+}
+
+/** Sends a problem report, optionally about one build (its ID helps support find it). */
+export function reportProblem(message: string, jobId: string | null): Promise<{ id: string; status: 'received' }> {
+  return request('/api/support/report', { method: 'POST', body: JSON.stringify({ message, ...(jobId ? { jobId } : {}) }) });
 }

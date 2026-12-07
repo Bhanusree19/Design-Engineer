@@ -12,6 +12,7 @@ function forJob(report, { target, rounds = [] } = {}) {
   }
   return {
     status: 'measured',
+    timings: report.timings || null,
     score: report.score,
     grade: report.grade,
     target,

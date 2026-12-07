@@ -27,14 +27,48 @@ follow the agreed rules.
 | Admin | None | `GET /api/admin/stats?days=1` (admin accounts only): builds, success rate, failures by code, billed minutes, top accounts |
 | Alerts | None | Daily 02:47 IST: error-level log `[ALERT]` when success rate < 80% over 24 h (with 5+ finished builds) |
 
+## Second round (migration 019)
+
+| Area | Now |
+| --- | --- |
+| Free plan | 40 build minutes every month, reset on the day of the month the account was created (31st signups reset on the last day of short months). Unused Free minutes don't carry over. |
+| Free abuse | Free minutes are tied to one account per Figma login (the plugin sends `figma.currentUser.id`; the backend stores only a SHA-256 hash). A second account on the same Figma login gets `FREE_ALREADY_USED`. Older plugins without the ID still build. |
+| Reset date | `minute_balance` returns `periodStart` and `resetsAt`. The plugin shows "resets 14 Jan" on the minutes bar and on Plans and minutes. |
+| Reminder | Within 3 days of a reset, the plugin shows a dismissible reminder when 10+ minutes are left (Free), or when a paid plan ends without auto-renewal. The daily job also emails it once per period when `RESEND_API_KEY` and `REMINDER_FROM` are set as Worker secrets; without them nothing is claimed, so turning email on later still reminds everyone due. |
+| Report a problem | Account sheet → Report a problem (pick a recent build or none), and a button on every failed build (that build preselected). Saved in `problem_reports` with the build ID; 5 per hour per account. Admins list open reports at `GET /api/admin/reports`. |
+| Admin stats | Also average build length, install and web-build seconds per framework, and open reports. |
+| Website | Home, About and Terms now say: Free 40 minutes every month, Plus 120 minutes, failed builds not charged, cancelled builds charged for time run, 10 minutes needed to start. |
+| Plugin manifest | Adds the `currentuser` permission (needed for the Figma login ID). Figma shows it at the next publish. |
+
+Build container size and npm installs were measured, not changed; see "Decisions" below.
+
+## Decisions
+
+**Build containers stay on `standard-1` (4 GiB, ½ vCPU).** The only smaller
+type, `basic`, also halves the CPU to ¼ vCPU. Installs and the Expo web export
+are CPU-bound (the code already notes Expo exports are slow on ½ vCPU), so
+builds would run roughly twice as long. Users would spend more of their minutes
+per build and more builds would hit the 15-minute limit, while the saving per
+build would be about half, not 55%. Revisit only if the admin stats show
+`avgBuildMinutes` well under 5 and memory stays under about 700 MB.
+
+**No pre-warmed npm cache in the build image.** Measured on one CPU core: a
+warmed cache took a Vite install from about 2.8 s to 1.7 s and made no clear
+difference for Expo (15–23 s either way), because the time goes on writing
+about 430 MB of files, not downloading. The cache would add about 460 MB to the
+image that every build container has to pull. Each build step also runs as its
+own random OS user, so one shared cache would hit permission errors. Builds now
+record install and web-build times (`result.fidelity.timings`, and in
+`/api/admin/stats`), so this can be revisited with real numbers.
+
 ## Tests
 
 | Suite | Command | Count |
 | --- | --- | --- |
 | Backend | `cd design-engineer-backend && npm test` | 138 pass, 3 skipped (need real Chromium) |
-| Worker | `cd cloudflare && npm test` | 38 |
-| SQL scenarios (billing, flows, hardening) | `cd design-engineer-backend && DATABASE_URL=postgres://… scripts/test-sql.sh` | 3 suites, 26 new checks |
-| Plugin flows in Chromium | `cd design-engineer-plugin && npm run build:preview && npm run test:e2e` | 57 |
+| Worker | `cd cloudflare && npm test` | 41 |
+| SQL scenarios (billing, flows, hardening, monthly Free) | `cd design-engineer-backend && DATABASE_URL=postgres://… scripts/test-sql.sh` | 4 suites, 92 checks |
+| Plugin flows in Chromium | `cd design-engineer-plugin && npm run build:preview && npm run test:e2e` | 61 |
 
 All four run in `.github/workflows/production-ci.yml` on every push and pull
 request. `scripts/test-sql.sh` drops and recreates its own database and refuses
@@ -48,9 +82,13 @@ Supabase URLs.
    wait until no build is queued or running (Containers page: 0 live job
    instances).
 3. **Database.** Confirm migrations 015, 016 and 017 are applied, then run
-   `design-engineer-backend/supabase/018_production_hardening.sql` in the
-   Supabase SQL editor. It creates the private `design-engineer-images` bucket;
-   check it under Storage.
+   `design-engineer-backend/supabase/018_production_hardening.sql`, then
+   `019_monthly_free_reminders_reports.sql`, in the Supabase SQL editor. 018
+   creates the private `design-engineer-images` bucket; check it under Storage.
+   Don't re-run 018 after 019 (019 replaces `create_metered_job` with a
+   version that takes the Figma login).
+   Optional: set `RESEND_API_KEY` and `REMINDER_FROM` as Worker secrets for
+   reminder emails.
 4. **Worker and containers.** `cd cloudflare && npm ci && npm run deploy`
    (needs Docker). Rate-limit namespace IDs `8101` and `8102` must not be used by
    another Worker on the account.
@@ -76,8 +114,6 @@ column.
 
 ## Still open
 
-- **Free plan:** still 40 minutes lifetime. Decide monthly or lifetime, then
-  change the `plans` row and the plugin and website copy.
 - **Writes and GitHub calls** (create or rename projects, link repos, list
   repos and branches, fetch screens, plan, submit, Codex device sign-in, model
   key checks) still run in the API container. They only happen while someone is
@@ -85,6 +121,5 @@ column.
   instance.
 - **Codex device sign-in** keeps its CLI process in the API container, so a
   restart during a sign-in asks the user to start it again.
-- **Build container size:** builds still use `standard-1` (4 GiB). Measure peak
-  memory with the fidelity check on before trying `basic`.
-- **npm package cache** for builds is not added yet.
+- **Reminder emails** need an email provider: set `RESEND_API_KEY` and a
+  verified `REMINDER_FROM` sender. The in-plugin reminder works without them.

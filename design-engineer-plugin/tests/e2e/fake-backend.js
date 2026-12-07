@@ -96,7 +96,10 @@
       if (!msg) return;
       const st = storage();
       switch (msg.type) {
-        case 'get-saved-session': reply({ type: 'saved-session', session: st.session || null }); break;
+        case 'get-saved-session':
+          reply({ type: 'saved-session', session: st.session || null });
+          reply({ type: 'figma-user', id: S.figmaUser || '1234567890' });
+          break;
         case 'save-session': st.session = msg.session; setStorage(st); reply({ type: 'session-saved' }); break;
         case 'clear-session': delete st.session; delete st.prefs; setStorage(st); reply({ type: 'session-cleared' }); break;
         case 'get-prefs': reply({ type: 'prefs', prefs: st.prefs || {} }); break;
@@ -147,7 +150,7 @@
     else S.links.push({ id: id('link'), project_id: p.id, repository: p.repository, branch: p.base_branch, app_root: '', stack: p.stack || null, stack_source: p.stack_source || null, repo_context: p.repo_context || null, is_default: !S.links.some((l) => l.project_id === p.id && l.is_default), created_at: nowIso() });
   }
   const toLink = (l) => ({ id: l.id, projectId: l.project_id, repository: l.repository, branch: l.branch, appRoot: '', stack: l.stack, stackSource: l.stack_source, repoContext: l.repo_context, isDefault: l.is_default, lastCheckedAt: null, createdAt: l.created_at });
-  const usage = () => Object.assign({}, S.usage);
+  const usage = () => Object.assign({}, S.usage, isNew() && S.resetsAt ? { resetsAt: S.resetsAt } : {});
   const githubOk = () => S.github.connected && !S.githubRevoked;
   const ghFail = () => json(401, { error: 'GitHub is not connected. Connect GitHub in the plugin first.', code: 'GITHUB_REAUTH_REQUIRED' });
 
@@ -340,10 +343,18 @@
     if (path === '/api/screens/implement') {
       if (S.usage.availableSeconds < 60) return json(402, { error: 'You have used all your build minutes.', code: 'MINUTES_EXHAUSTED' });
       if (S.nextImplementError) { const e = S.nextImplementError; S.nextImplementError = null; return json(e.status, { error: e.error, code: e.code }); }
+      S.lastFigmaUser = body.figmaUser || null;
       const p = project(body.projectId);
       const j = { id: `aaaaaaaa-0000-4000-8000-${String(++S.seq).padStart(12, '0')}`, project_id: p.id, status: 'queued', polls: 0, screens: body.screens.map((s) => s.screen), repository: p.repository, base_branch: p.base_branch, agent: p.coding_agent, created_at: nowIso(), result: null, error: null, billed: null };
       S.jobs.push(j);
       return json(200, { jobId: j.id, status: 'queued' });
+    }
+    if (path === '/api/support/report' && method === 'POST') {
+      if (!body.message || !String(body.message).trim()) return json(400, { error: 'Describe the problem first.', code: 'REPORT_EMPTY' });
+      S.reports = S.reports || [];
+      const id = `bbbbbbbb-0000-4000-8000-${String(S.reports.length + 1).padStart(12, '0')}`;
+      S.reports.push({ id, jobId: body.jobId || null, message: body.message });
+      return json(201, { id, status: 'received' });
     }
     m = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(path);
     if (m && method === 'POST') {

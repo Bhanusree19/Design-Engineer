@@ -54,9 +54,9 @@ async function finishJob(jobId,status,result=null,error=null){
 }
 async function meterJob(jobId){return rpc('meter_job_seconds',{p_job:jobId})}
 async function claimJob(jobId){return rpc('claim_metered_job',{p_job:jobId})}
-async function createJob(userId,projectId,screens,encryptedToken){
+async function createJob(userId,projectId,screens,encryptedToken,figmaHash=null){
  return rpc('create_metered_job',{p_user:userId,p_project:projectId,
-  p_screens:screens,p_encrypted_token:encryptedToken});
+  p_screens:screens,p_encrypted_token:encryptedToken,p_figma_hash:figmaHash});
 }
 async function grantPayment(orderId,paymentId,signature){
  return rpc('grant_verified_payment',{

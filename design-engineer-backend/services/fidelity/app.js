@@ -123,6 +123,7 @@ async function prepareStaticApp({ worktree, scratch, manifest, log = () => {}, b
   if (fw.kind === 'static') return { root: appDir, framework: 'static', ms: Date.now() - started };
   if (fw.kind === 'unknown') throw new Error('No web build found: expected a Vite or Expo app, or a "build" script');
   const identity = await osIsolation.prepare({ workspace: work, home });
+  const installStarted = Date.now();
   if (!fs.existsSync(path.join(appDir, 'node_modules'))) {
     const [cmd, args] = installCommand(appDir, work);
     log(`[fidelity] Installing dependencies (${cmd} ${args[0]})`);
@@ -133,6 +134,9 @@ async function prepareStaticApp({ worktree, scratch, manifest, log = () => {}, b
       await runIsolated('npm', ['install', '--no-audit', '--no-fund'], { cwd: appDir, home, identity, timeoutMs: Math.min(left(), 4 * 60 * 1000), log });
     }
   }
+  const installMs = Date.now() - installStarted;
+  log(`[fidelity] Install took ${Math.round(installMs / 1000)} s`);
+  const buildStarted = Date.now();
   const [bcmd, bargs] = buildCommand(fw.kind, appDir);
   log(`[fidelity] Building the ${fw.kind} app for the web`);
   // Expo/Metro web exports are CPU-bound and slow on a half-vCPU container.
@@ -142,7 +146,7 @@ async function prepareStaticApp({ worktree, scratch, manifest, log = () => {}, b
     root = ['dist', 'build', 'web-build', 'out'].map((d) => path.join(appDir, d)).find((d) => fs.existsSync(path.join(d, 'index.html')));
   }
   if (!root || !fs.existsSync(path.join(root, 'index.html'))) throw new Error('The web build produced no index.html');
-  return { root, framework: fw.kind, ms: Date.now() - started };
+  return { root, framework: fw.kind, ms: Date.now() - started, installMs, buildMs: Date.now() - buildStarted };
 }
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',

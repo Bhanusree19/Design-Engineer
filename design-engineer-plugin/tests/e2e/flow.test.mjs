@@ -864,3 +864,66 @@ test('[new] model not connected at submit: the plugin opens the model screen', a
   assert.equal((await server(page)).jobs.length, 0, 'no build was created');
   await page.context().close();
 });
+
+test('[new] Free minutes show their monthly reset date and a reminder 3 days before', async () => {
+  const resetsAt = new Date(Date.now() + 2 * 86400000).toISOString();
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' }, resetsAt,
+    usage: { plan: 'free', planName: 'Free', allowanceSeconds: 2400, usedSeconds: 480, availableSeconds: 1920, remainingSeconds: 1920, reservedSeconds: 0, priceInr: 0, expiresAt: null } });
+  await expectRoute(page, 'home');
+  await see(page, 'resets');
+  await see(page, 'You have 32 minutes left this month');
+  await btn(page, 'Dismiss').click();
+  await notSee(page, 'You have 32 minutes left this month');
+  await page.locator('.minibar').getByRole('button', { name: 'Upgrade' }).click();
+  await expectRoute(page, 'billing');
+  await see(page, 'Resets');
+  await see(page, '40 build minutes every month');
+  await page.context().close();
+});
+
+test('[new] no reminder when the reset is more than 3 days away', async () => {
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' },
+    resetsAt: new Date(Date.now() + 10 * 86400000).toISOString(),
+    usage: { plan: 'free', planName: 'Free', allowanceSeconds: 2400, usedSeconds: 0, availableSeconds: 2400, remainingSeconds: 2400, reservedSeconds: 0, priceInr: 0, expiresAt: null } });
+  await expectRoute(page, 'home');
+  await see(page, 'resets');
+  await notSee(page, "they don't carry over");
+  await page.context().close();
+});
+
+test('[new] report a problem from the account sheet', async () => {
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' } });
+  await expectRoute(page, 'home');
+  await btn(page, 'Account').click();
+  await page.locator('.slink', { hasText: 'Report a problem' }).click();
+  await expectRoute(page, 'report');
+  assert.ok(await btn(page, 'Send report').isDisabled(), 'nothing to send yet');
+  await page.locator('textarea').fill('The plugin froze on the screens step.');
+  await btn(page, 'Send report').click();
+  await expectRoute(page, 'home');
+  await see(page, 'your report was sent');
+  const sent = (await server(page)).reports;
+  assert.deepEqual(sent.map((r) => [r.jobId, r.message]), [[null, 'The plugin froze on the screens step.']]);
+  await page.context().close();
+});
+
+test('[new] report a problem from a failed build sends that build ID; builds send the Figma login', async () => {
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' }, codex: { connected: true, user: 'hari@example.com' }, nextJobFails: true, jobPollsToFinish: 1, figmaUser: '998877' });
+  await row(page, 'Grocery delivery app').click();
+  await btn(page, 'Build screens').click();
+  await btn(page, 'Fetch 3 screens').click();
+  await expectRoute(page, 'plan', 6000);
+  await btn(page, 'Start build').click();
+  await expectRoute(page, 'result', 8000);
+  assert.equal((await server(page)).lastFigmaUser, '998877');
+  const jobId = (await server(page)).jobs[0].id;
+  await btn(page, 'Report a problem').click();
+  await expectRoute(page, 'report');
+  await see(page, 'Build ID ' + jobId);
+  await page.locator('textarea').fill('npm test failed but my repo passes locally.');
+  await btn(page, 'Send report').click();
+  await expectRoute(page, 'result');
+  await see(page, 'your report was sent');
+  assert.equal((await server(page)).reports[0].jobId, jobId);
+  await page.context().close();
+});

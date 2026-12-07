@@ -149,6 +149,7 @@ a { color: var(--accent); }
 .input::placeholder { color: var(--muted); }
 select.input { appearance: auto; }
 .textarea { height: 72px; padding-top: 8px; resize: none; }
+.textarea.report-text { height: 140px; }
 .err { font-size: 11.5px; color: var(--bad); }
 .help { font-size: 11.5px; color: var(--muted); }
 .grow-x { flex: 1; }

@@ -2714,14 +2714,23 @@ app.post('/api/jobs',async(req,res)=>{
       return res.status(400).json({error:'Fetch and save all selected Figma screens before implementation.'});
     // Atomic Postgres RPC reserves the user's remaining minutes before
     // inserting the job. Multiple concurrent clicks cannot double-spend.
+    // The Figma login is hashed before it is stored; Free minutes are tied to
+    // one account per Figma login.
+    const figmaUser=typeof req.body?.figmaUser==='string'&&/^[A-Za-z0-9:_-]{1,80}$/.test(req.body.figmaUser)?req.body.figmaUser:null;
+    const figmaHash=figmaUser?crypto.createHash('sha256').update('figma:'+figmaUser).digest('hex'):null;
     const jobId=await billing.createJob(auth.user.id,projectId,
-      names.map(screen=>({screen})),encryptText(auth.token));
+      names.map(screen=>({screen})),encryptText(auth.token),figmaHash);
     return res.status(201).json({jobId,status:'queued'});
   }catch(error){
     if(/MINUTES_EXHAUSTED/.test(error?.message||''))
       return res.status(402).json({
         error:'Your implementation minutes are exhausted. Upgrade or renew your plan.',
         code:'MINUTES_EXHAUSTED'
+      });
+    if(/FREE_ALREADY_USED/.test(error?.message||''))
+      return res.status(402).json({
+        error:'This Figma account already used its Free minutes with another sign-in. Upgrade to keep building.',
+        code:'FREE_ALREADY_USED'
       });
     if(/MINUTES_TOO_LOW/.test(error?.message||''))
       return res.status(402).json({
