@@ -797,3 +797,70 @@ test('[new] dark theme uses the Figma dark colours', async () => {
   await shot(page, 'new-dark-home');
   await page.context().close();
 });
+
+test('[new] cancel a running build: confirm, no PR, time run is charged', async () => {
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' }, codex: { connected: true, user: 'hari@example.com' }, jobPollsToFinish: 1000 });
+  await row(page, 'Grocery delivery app').click();
+  await btn(page, 'Build screens').click();
+  await btn(page, 'Fetch 3 screens').click();
+  await expectRoute(page, 'plan', 6000);
+  await btn(page, 'Start build').click();
+  await expectRoute(page, 'running');
+  await see(page, 'Writing code', 8000);
+  await btn(page, 'Cancel build').click();
+  await see(page, 'Time already run is charged, plus 10 s.');
+  await btn(page, 'Keep building').click();
+  assert.equal((await server(page)).jobs[0].status, 'running', 'Keep building leaves the build alone');
+  await btn(page, 'Cancel build').click();
+  await btn(page, 'Yes, cancel build').click();
+  await expectRoute(page, 'result', 6000);
+  await see(page, 'Build cancelled');
+  await see(page, 'No pull request was opened.');
+  await see(page, '1 min 10 s');
+  assert.equal((await server(page)).jobs[0].status, 'cancelled');
+  await btn(page, 'Back to project').click();
+  await expectRoute(page, 'project');
+  await see(page, 'Cancelled');
+  assert.deepEqual(page.errors, []);
+  await page.context().close();
+});
+
+test('[new] a build needs 10 minutes available: the Plan says so and offers an upgrade', async () => {
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' }, codex: { connected: true, user: 'hari@example.com' },
+    usage: { plan: 'free', planName: 'Free', allowanceSeconds: 2400, usedSeconds: 1950, availableSeconds: 450, remainingSeconds: 450, reservedSeconds: 0, priceInr: 0, expiresAt: null } });
+  await row(page, 'Grocery delivery app').click();
+  await btn(page, 'Build screens').click();
+  await btn(page, 'Fetch 3 screens').click();
+  await expectRoute(page, 'plan', 6000);
+  await see(page, 'A build needs 10 minutes; 7 left');
+  await page.locator('.checklist .c', { hasText: 'A build needs 10 minutes' }).getByRole('button', { name: 'Upgrade' }).click();
+  await expectRoute(page, 'billing');
+  await page.context().close();
+});
+
+test('[new] builds paused after repeated failures: Plan shows it and the server refusal is explained', async () => {
+  const until = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' }, codex: { connected: true, user: 'hari@example.com' },
+    buildsPausedUntil: until,
+    nextImplementError: { status: 429, code: 'BUILD_PAUSED', error: 'Builds are paused for a few hours after 5 failed builds today. Check your AI model and repository, then try again later.' } });
+  await row(page, 'Grocery delivery app').click();
+  await btn(page, 'Build screens').click();
+  await btn(page, 'Fetch 3 screens').click();
+  await expectRoute(page, 'plan', 6000);
+  await see(page, 'after 5 failed builds today');
+  await page.context().close();
+});
+
+test('[new] model not connected at submit: the plugin opens the model screen', async () => {
+  const page = await openPlugin('new', { projects: [linked()], github: { connected: true, user: 'harip0919' }, codex: { connected: true, user: 'hari@example.com' },
+    nextImplementError: { status: 409, code: 'MODEL_NOT_CONNECTED', error: 'Your AI model is not connected. Connect it, then try again.' } });
+  await row(page, 'Grocery delivery app').click();
+  await btn(page, 'Build screens').click();
+  await btn(page, 'Fetch 3 screens').click();
+  await expectRoute(page, 'plan', 6000);
+  await btn(page, 'Start build').click();
+  await expectRoute(page, 'model', 6000);
+  await see(page, 'Your AI model is not connected.');
+  assert.equal((await server(page)).jobs.length, 0, 'no build was created');
+  await page.context().close();
+});

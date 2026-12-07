@@ -173,7 +173,9 @@ export function ProjectPage({ state, actions }: Props) {
                     b.pullRequestUrl ? (
                       <span className="tag ok">{pr ? `PR #${pr}` : 'PR'}</span>
                     ) : <span className="tag ok">Done</span>
-                  ) : b.status === 'failed' || b.status === 'cancelled' ? (
+                  ) : b.status === 'cancelled' ? (
+                    <span className="tag">Cancelled</span>
+                  ) : b.status === 'failed' ? (
                     <span className="tag bad">Failed</span>
                   ) : (
                     <span className="tag run">Running</span>

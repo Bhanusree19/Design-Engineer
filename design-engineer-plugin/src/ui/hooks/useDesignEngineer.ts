@@ -92,7 +92,7 @@ export interface RunningJob {
 export interface BuildResult {
   jobId: string;
   projectId: string;
-  status: 'completed' | 'failed';
+  status: 'completed' | 'failed' | 'cancelled';
   pullRequestUrl: string | null;
   branch: string | null;
   baseBranch: string | null;
@@ -1562,10 +1562,13 @@ export function useDesignEngineer() {
     setBusy('starting');
     try {
       const minutes = await refreshBilling();
-      if (minutes && minutes.usage.availableSeconds < 60) {
+      const minStart = minutes?.minStartSeconds || 60;
+      if (minutes && minutes.usage.availableSeconds < minStart) {
         setBusy(null);
         push({ name: 'billing' });
-        setError('You have less than 1 build minute left. Choose Plus or Studio to keep building.');
+        setError(minStart > 60
+          ? `A build needs at least ${Math.round(minStart / 60)} minutes available. Choose Plus or Studio to keep building.`
+          : 'You have less than 1 build minute left. Choose Plus or Studio to keep building.');
         return;
       }
       const ready = await applyModelToProject(p);
@@ -1600,13 +1603,43 @@ export function useDesignEngineer() {
       resetTo([{ name: 'home' }, { name: 'project', params: { id: ready.id } }, { name: 'running' }]);
       startJobPolling(base);
     } catch (err) {
-      if (err instanceof api.ApiError && (err.status === 402 || err.code === 'MINUTES_EXHAUSTED')) {
+      if (err instanceof api.ApiError && (err.status === 402 || err.code === 'MINUTES_EXHAUSTED' || err.code === 'MINUTES_TOO_LOW')) {
         setBusy(null);
         push({ name: 'billing' });
         setError(err.message);
         return;
       }
+      if (err instanceof api.ApiError && err.code === 'MODEL_NOT_CONNECTED') {
+        setBusy(null);
+        push({ name: 'model' });
+        setError(err.message);
+        return;
+      }
+      // BUILD_PAUSED, BUILD_LIMIT and RATE_LIMITED carry a message written for people.
       fail(describe(err, "The build couldn't start."), err);
+    }
+  }
+
+  /** Cancels the running build. Time already run is charged, plus 10 s. */
+  async function cancelBuild() {
+    const job = runningJobRef.current;
+    if (!job || job.jobId.startsWith('sync-')) return;
+    clearFeedback();
+    setBusy('cancelling');
+    try {
+      await authed(() => api.cancelImplementationJob(job.jobId));
+      stopJobPoll();
+      const status = await authed(() => api.getImplementationJob(job.jobId));
+      setBusy(null);
+      await finishJob(job, status);
+    } catch (err) {
+      setBusy(null);
+      if (err instanceof api.ApiError && err.status === 409) {
+        // It finished on its own meanwhile; polling shows the real result.
+        setNotice('The build had already finished.');
+        return;
+      }
+      fail(describe(err, "Couldn't cancel the build."), err);
     }
   }
 
@@ -1701,10 +1734,11 @@ export function useDesignEngineer() {
     }
     const r = status.result || null;
     const ok = status.status === 'completed' && !!r?.pullRequestUrl;
+    const cancelled = status.status === 'cancelled';
     setResult({
       jobId: job.jobId,
       projectId: job.projectId,
-      status: ok ? 'completed' : 'failed',
+      status: ok ? 'completed' : cancelled ? 'cancelled' : 'failed',
       pullRequestUrl: r?.pullRequestUrl || null,
       branch: r?.branch || job.proposedBranch,
       baseBranch: job.branch,
@@ -1721,7 +1755,7 @@ export function useDesignEngineer() {
     void refreshBilling();
     if (current().name === 'running') replace({ name: 'result' });
     else if (current().name !== 'result' && projectRef.current?.id === job.projectId && current().name === 'project') {
-      setNotice(ok ? 'Your build finished. The pull request is ready.' : "Your last build didn't finish.");
+      setNotice(ok ? 'Your build finished. The pull request is ready.' : cancelled ? 'Your build was cancelled.' : "Your last build didn't finish.");
     }
     if (projectRef.current?.id === job.projectId) void loadBuilds(projectRef.current);
   }
@@ -1921,6 +1955,7 @@ export function useDesignEngineer() {
     chooseTarget,
     preparePlan,
     startImplementation,
+    cancelBuild,
     tryAgain,
     backToPlan,
     backToProject,

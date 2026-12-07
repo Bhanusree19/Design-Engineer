@@ -307,7 +307,7 @@ export function Billing({ state, actions }: Props) {
                       <span>{x.screenCount} screen{x.screenCount === 1 ? '' : 's'} · {readableSeconds(x.billedSeconds)} charged</span>
                     </span>
                     <span className={`tag ${x.status === 'completed' ? 'ok' : x.status === 'failed' ? 'bad' : 'run'}`}>
-                      {x.status === 'completed' ? 'Done' : x.status === 'failed' ? 'Failed' : 'Running'}
+                      {x.status === 'completed' ? 'Done' : x.status === 'failed' ? 'Failed' : x.status === 'cancelled' ? 'Cancelled' : 'Running'}
                     </span>
                   </div>
                 ))}

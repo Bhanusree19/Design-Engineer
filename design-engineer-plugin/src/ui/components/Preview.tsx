@@ -11,6 +11,9 @@ export function PreviewGallery({ preview }: { preview: BuildPreview | null | und
   if (!preview) return null;
   const screens = preview.screens || [];
   if (!screens.length) {
+    if ((preview as { status?: string }).status === 'expired') {
+      return <p className="pv-none">Previews are kept for 30 days. Open the pull request to see the screens.</p>;
+    }
     return <p className="pv-none">A preview isn't available for this build. Open the pull request to see the screens.</p>;
   }
   return (

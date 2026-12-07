@@ -242,9 +242,10 @@
     }
 
     // Billing
-    if (path === '/api/billing/status') return json(200, { usage: usage(), paymentsEnabled: true, plans: [
+    if (path === '/api/billing/status') return json(200, { usage: usage(), paymentsEnabled: true,
+      ...(isNew() ? { minStartSeconds: 600, buildsPausedUntil: S.buildsPausedUntil || null } : {}), plans: [
       { slug: 'free', name: 'Free', build_minutes: 40, price_inr: 0, currency: 'INR', features: [], sort_order: 1 },
-      { slug: 'plus', name: 'Plus', build_minutes: 100, price_inr: 799, currency: 'INR', features: [], sort_order: 2 },
+      { slug: 'plus', name: 'Plus', build_minutes: isNew() ? 120 : 100, price_inr: 799, currency: 'INR', features: [], sort_order: 2 },
       { slug: 'studio', name: 'Studio', build_minutes: 200, price_inr: 1699, currency: 'INR', features: [], sort_order: 3 },
     ] });
     if (path === '/api/billing/order') return json(200, { checkoutUrl: 'https://pay.example/checkout?fake=1' });
@@ -338,10 +339,21 @@
     }
     if (path === '/api/screens/implement') {
       if (S.usage.availableSeconds < 60) return json(402, { error: 'You have used all your build minutes.', code: 'MINUTES_EXHAUSTED' });
+      if (S.nextImplementError) { const e = S.nextImplementError; S.nextImplementError = null; return json(e.status, { error: e.error, code: e.code }); }
       const p = project(body.projectId);
       const j = { id: `aaaaaaaa-0000-4000-8000-${String(++S.seq).padStart(12, '0')}`, project_id: p.id, status: 'queued', polls: 0, screens: body.screens.map((s) => s.screen), repository: p.repository, base_branch: p.base_branch, agent: p.coding_agent, created_at: nowIso(), result: null, error: null, billed: null };
       S.jobs.push(j);
       return json(200, { jobId: j.id, status: 'queued' });
+    }
+    m = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(path);
+    if (m && method === 'POST') {
+      const j = S.jobs.find((x) => x.id === m[1]);
+      if (!j) return json(404, { error: 'Implementation job not found.' });
+      if (j.status !== 'queued' && j.status !== 'running') return json(409, { error: 'Build has already ended.', code: 'BUILD_ENDED' });
+      const charged = j.status === 'running' ? 60 + 10 : 0;
+      j.status = 'cancelled'; j.billed = charged; j.result = { errorCode: 'CANCELLED' }; j.error = 'Cancelled by you.';
+      S.usage.usedSeconds += charged; S.usage.availableSeconds -= charged; S.usage.remainingSeconds -= charged;
+      return json(200, { id: j.id, status: 'cancelled' });
     }
     m = /^\/api\/jobs\/(.+)$/.exec(path);
     if (m) {

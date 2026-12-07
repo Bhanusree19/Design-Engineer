@@ -102,9 +102,15 @@ export function Plan({ state, actions }: Props) {
   }
 
   const usage = state.billing?.usage;
+  const minStart = state.billing?.minStartSeconds || 60;
+  const pausedUntil = state.billing?.buildsPausedUntil ? Date.parse(state.billing.buildsPausedUntil) : 0;
   if (usage) {
     if (usage.availableSeconds < 60) items.push({ ok: false, text: 'Less than 1 build minute left', fix: { label: 'Upgrade', run: () => void actions.openBilling() } });
+    else if (usage.availableSeconds < minStart) items.push({ ok: false, text: `A build needs ${Math.round(minStart / 60)} minutes; ${Math.floor(usage.availableSeconds / 60)} left`, fix: { label: 'Upgrade', run: () => void actions.openBilling() } });
     else items.push({ ok: true, text: `${Math.floor(usage.availableSeconds / 60)} build minutes left` });
+  }
+  if (pausedUntil > state.now) {
+    items.push({ ok: false, text: `Builds paused until ${new Date(pausedUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} after 5 failed builds today` });
   }
 
   const blocking = items.filter((i) => !i.ok).length;
@@ -201,6 +207,7 @@ export function Plan({ state, actions }: Props) {
 
 export function Running({ state, actions }: Props) {
   const job = state.runningJob;
+  const [confirmCancel, setConfirmCancel] = useState(false);
   if (!job) {
     return (
       <>
@@ -240,7 +247,20 @@ export function Running({ state, actions }: Props) {
         </dl>
       </Body>
       <Footer>
-        <button type="button" className="btn btn-ghost" onClick={actions.backToProject}>Back to project</button>
+        {confirmCancel ? (
+          <>
+            <button type="button" className="btn btn-danger" disabled={state.busy === 'cancelling'} onClick={() => void actions.cancelBuild()}>
+              {state.busy === 'cancelling' ? 'Cancelling…' : 'Yes, cancel build'}
+            </button>
+            <button type="button" className="btn btn-ghost" disabled={state.busy === 'cancelling'} onClick={() => setConfirmCancel(false)}>Keep building</button>
+            <p className="hint">{job.serverStarted ? 'Time already run is charged, plus 10 s. No pull request is opened.' : 'It hasn\'t started yet, so nothing is charged.'}</p>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn btn-ghost" onClick={actions.backToProject}>Back to project</button>
+            <button type="button" className="btn btn-ghost" onClick={() => setConfirmCancel(true)}>Cancel build</button>
+          </>
+        )}
       </Footer>
     </>
   );
@@ -290,6 +310,23 @@ export function Result({ state, actions }: Props) {
         </Body>
         <Footer>
           <a className="btn btn-primary" href={r.pullRequestUrl || '#'} target="_blank" rel="noreferrer"><External />Open pull request</a>
+          <button type="button" className="btn btn-ghost" onClick={actions.backToProject}>Back to project</button>
+        </Footer>
+      </>
+    );
+  }
+  if (r.status === 'cancelled') {
+    return (
+      <>
+        <BackHeader title={state.project?.name} onBack={actions.backToProject} />
+        <Body>
+          <h3>Build cancelled</h3>
+          <p className="lede">No pull request was opened. Your screens and plan are kept.</p>
+          <Messages error={state.error} notice={state.notice} onDismiss={actions.dismissError} />
+          <Charge billed={r.billedSeconds} buffer={r.startBufferSeconds} />
+        </Body>
+        <Footer>
+          <button type="button" className="btn btn-primary" disabled={state.busy === 'starting'} onClick={() => void actions.tryAgain()}><Refresh />Build again</button>
           <button type="button" className="btn btn-ghost" onClick={actions.backToProject}>Back to project</button>
         </Footer>
       </>

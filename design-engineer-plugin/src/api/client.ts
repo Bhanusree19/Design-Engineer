@@ -531,7 +531,7 @@ export const MODEL_ERROR_CODES: readonly JobErrorCode[] = [
 
 export interface ImplementationJob {
   id: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   /** On failed jobs this holds only `errorCode`; read other fields after checking pullRequestUrl. */
   result: (ImplementationResult & { errorCode?: JobErrorCode }) | null;
   error: string | null;
@@ -541,6 +541,10 @@ export interface ImplementationJob {
 }
 export function getImplementationJob(jobId: string): Promise<ImplementationJob> {
   return request('/api/jobs/' + encodeURIComponent(jobId));
+}
+/** Stops a queued or running build. Time already run is charged, plus 10 s. */
+export function cancelImplementationJob(jobId: string): Promise<{ id: string; status: 'cancelled' }> {
+  return request('/api/jobs/' + encodeURIComponent(jobId) + '/cancel', { method: 'POST', body: '{}' });
 }
 export function implementScreens(
   projectId: string,
@@ -588,6 +592,10 @@ export interface BillingStatus {
   membership?: {expired:boolean;previousPlan:string|null;periodEnd:string|null};
   recurringEnabled?: boolean;
   renewal?: {plan:string;status:string;autoRenew:boolean;cancelAtPeriodEnd:boolean}|null;
+  /** Minimum available seconds to start a build (600 on current backends). */
+  minStartSeconds?: number;
+  /** Set when builds are paused after repeated failures. */
+  buildsPausedUntil?: string | null;
 }
 export function billingStatus(): Promise<BillingStatus> {
   return request('/api/billing/status');
