@@ -1,0 +1,18 @@
+# API container image: sign-in, GitHub, screen fetch, plans and job submission.
+# Same backend as the build image, without Chromium (only builds run the
+# fidelity check), so it is about 400 MB smaller and starts faster.
+# Build context is cloudflare/ (prepared by npm run prepare:image).
+FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git ca-certificates curl tini \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY build/backend/package*.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+# Model key checks run the provider CLIs, so they stay in this image.
+RUN npm install -g --no-audit --no-fund @anthropic-ai/claude-code
+COPY build/backend/ ./
+ENV PORT=4000 NODE_ENV=production AGENT_OS_ISOLATION=1
+EXPOSE 4000
+ENTRYPOINT ["/usr/bin/tini","--"]
+CMD ["node","server.js"]

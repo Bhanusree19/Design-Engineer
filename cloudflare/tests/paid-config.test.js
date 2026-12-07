@@ -61,3 +61,13 @@ test('Cost guardrails: build container cap, rate limits, maintenance cron, log s
  assert.match(runtime,/sleepAfter='5m'/);
  assert.match(runtime,/\['queued','created_at',20\]/);
 });
+
+test('API image leaves out Chromium; the build image keeps it for the fidelity check',()=>{
+ const api=readFileSync(new URL('Dockerfile.api',here),'utf8');
+ assert.equal(config.containers[0].image,'./Dockerfile.api');
+ assert.equal(config.containers[1].image,'./Dockerfile');
+ assert(!api.includes('playwright'),'no Chromium in the API image');
+ assert.match(docker,/playwright-core install --with-deps chromium/);
+ assert.match(api,/AGENT_OS_ISOLATION=1/);
+ assert(!api.includes('ENV SUPABASE_SERVICE_ROLE_KEY='));
+});
