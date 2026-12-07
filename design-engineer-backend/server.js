@@ -37,6 +37,9 @@ const fidelity=require('./services/fidelity');
 const jobErrors=require('./services/job-errors');
 const {postLocalJson}=require('./services/local-request');
 const {isAdmin}=require('./services/admin');
+const {createOauthStateStore}=require('./services/oauth-state');
+const {createImageStore,referencePath}=require('./services/image-store');
+const imageStore=createImageStore();
 
 const app = express();
 
@@ -346,7 +349,17 @@ async function upsertProfile(user, token) {
 // AUTH ENDPOINTS
 // -----------------------------------------------------------------------------
 
-app.post('/auth/signup', async (req, res) => {
+// Email and password sign-in is retired: Google is the only sign-in, and
+// existing email accounts merge into Google by email. Kept behind a flag for
+// local development only.
+function passwordAuthRetired(req, res, next) {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PASSWORD_AUTH !== '1') {
+    return res.status(410).json({ error: 'Email sign-in has been retired. Continue with Google.', code: 'PASSWORD_AUTH_RETIRED' });
+  }
+  next();
+}
+
+app.post('/auth/signup', passwordAuthRetired, async (req, res) => {
   const { email, password } = req.body || {};
 
   const cleanEmail = String(email || '').trim().toLowerCase();
@@ -400,7 +413,7 @@ app.post('/auth/signup', async (req, res) => {
   }
 });
 
-app.post('/auth/signin', async (req, res) => {
+app.post('/auth/signin', passwordAuthRetired, async (req, res) => {
   const { email, password } = req.body || {};
 
   const cleanEmail = String(email || '').trim().toLowerCase();
@@ -558,15 +571,7 @@ async function requireGithubConnection(auth, res) {
 // GITHUB OAUTH STATE  (short-lived, in-memory, standard OAuth transient state)
 // -----------------------------------------------------------------------------
 
-const oauthStates = new Map();
-const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-
-function pruneOauthStates() {
-  const now = Date.now();
-  for (const [state, claim] of oauthStates) {
-    if (claim.expiresAt < now) oauthStates.delete(state);
-  }
-}
+const oauthStateStore = createOauthStateStore();
 
 app.post('/api/github/connect', async (req, res) => {
   const auth = await requireUser(req, res);
@@ -578,14 +583,15 @@ app.post('/api/github/connect', async (req, res) => {
     });
   }
 
-  pruneOauthStates();
-
   const state = crypto.randomBytes(24).toString('hex');
-  oauthStates.set(state, {
-    userId: auth.user.id,
-    accessToken: auth.token,
-    expiresAt: Date.now() + OAUTH_STATE_TTL_MS,
-  });
+  try {
+    await oauthStateStore.create('github', state, {
+      userId: auth.user.id,
+      payload: { accessToken: encryptText(auth.token) },
+    });
+  } catch (error) {
+    return res.status(503).json({ error: 'GitHub sign-in is unavailable. Retry shortly.' });
+  }
 
   const redirectUri = `${BACKEND_URL}/auth/github/callback`;
   const url =
@@ -599,11 +605,11 @@ app.post('/api/github/connect', async (req, res) => {
   res.json({ url });
 });
 
-app.get('/auth/github', (req, res) => {
+app.get('/auth/github', async (req, res) => {
   const { state } = req.query;
 
-  const claim = oauthStates.get(state);
-  if (!claim || claim.expiresAt < Date.now()) {
+  const claim = await oauthStateStore.peek('github', typeof state === 'string' ? state : '').catch(() => null);
+  if (!claim) {
     return res
       .status(400)
       .send('GitHub authorization link expired. Close this tab and click Connect GitHub again in the plugin.');
@@ -624,14 +630,18 @@ app.get('/auth/github', (req, res) => {
 app.get('/auth/github/callback', async (req, res) => {
   const { code, state } = req.query;
 
-  const claim = oauthStates.get(state);
-  if (!claim || claim.expiresAt < Date.now()) {
+  const stored = await oauthStateStore.take('github', typeof state === 'string' ? state : '').catch(() => null);
+  if (!stored) {
     return res
       .status(400)
       .send('Session expired. Close this tab and try connecting GitHub again from the plugin.');
   }
-
-  oauthStates.delete(state);
+  let claim;
+  try {
+    claim = { userId: stored.userId, accessToken: decryptText(stored.payload.accessToken) };
+  } catch {
+    return res.status(400).send('Session expired. Close this tab and try connecting GitHub again from the plugin.');
+  }
 
   try {
     const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
@@ -740,30 +750,40 @@ app.post('/api/github/disconnect', async (req, res) => {
 // Supabase auth.users.
 // -----------------------------------------------------------------------------
 
-const googleOauthStates = new Map();
 const GOOGLE_OAUTH_TTL_MS = 10 * 60 * 1000;
 
-function pruneGoogleOauthStates() {
-  const now = Date.now();
-  for (const [state, claim] of googleOauthStates) {
-    if (claim.expiresAt < now) googleOauthStates.delete(state);
-  }
-}
-
-// Each OAuth attempt gets its own supabase client (with its own in-memory PKCE
-// code verifier) so concurrent sign-ins never overwrite each other's state.
-function createGoogleOAuthClient() {
-  return createClient(
+// Each OAuth attempt gets its own supabase client whose PKCE code verifier is
+// held in a plain object. The object is saved (encrypted) with the sign-in
+// state, so the callback can finish on a different container instance or after
+// a restart.
+function createGoogleOAuthClient(saved = {}) {
+  const store = { ...saved };
+  const client = createClient(
     SUPABASE_URL || 'http://localhost',
     SUPABASE_ANON_KEY || 'x',
     {
       auth: {
         flowType: 'pkce',
         autoRefreshToken: false,
-        persistSession: false,
+        persistSession: true,
+        detectSessionInUrl: false,
+        storage: {
+          getItem: (key) => (Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null),
+          setItem: (key, value) => { store[key] = value; },
+          removeItem: (key) => { delete store[key]; },
+        },
       },
     }
   );
+  return { client, store };
+}
+
+function sealJson(value) { return encryptText(JSON.stringify(value)); }
+function openJson(value) { return JSON.parse(decryptText(value)); }
+
+async function markGoogleState(state, patch) {
+  try { await oauthStateStore.update('google', state, patch); }
+  catch (e) { console.error('[Design Engineer] Google sign-in state update failed:', e.message); }
 }
 
 app.post('/auth/google/connect', async (req, res) => {
@@ -772,8 +792,6 @@ app.post('/auth/google/connect', async (req, res) => {
       error: 'SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY are not configured on the backend.',
     });
   }
-
-  pruneGoogleOauthStates();
 
   const state = crypto.randomBytes(24).toString('hex');
   // The state goes in the PATH, not the query. GoTrue (Supabase Auth) appends
@@ -785,12 +803,13 @@ app.post('/auth/google/connect', async (req, res) => {
   const redirectTo = `${BACKEND_URL}/auth/google/callback/${encodeURIComponent(state)}`;
 
   try {
-    const client = createGoogleOAuthClient();
+    const { client, store } = createGoogleOAuthClient();
 
     const { data, error } = await client.auth.signInWithOAuth({
       provider: 'google',
       options: {
         redirectTo,
+        skipBrowserRedirect: true,
         queryParams: {
           prompt: 'select_account',
         },
@@ -805,13 +824,9 @@ app.post('/auth/google/connect', async (req, res) => {
       });
     }
 
-    googleOauthStates.set(state, {
-      client,
-      status: 'pending',
-      session: null,
-      error: null,
-      expiresAt: Date.now() + GOOGLE_OAUTH_TTL_MS,
-    });
+    await oauthStateStore.create('google', state, {
+      payload: { status: 'pending', verifier: sealJson(store) },
+    }, GOOGLE_OAUTH_TTL_MS);
 
     res.json({ url: data.url, state });
   } catch (e) {
@@ -828,30 +843,29 @@ async function handleGoogleCallback(code, state, res) {
     `[Design Engineer] Google callback for state ${state ? String(state).slice(0, 8) : '(none)'}`
   );
 
-  const claim = state && googleOauthStates.get(String(state));
-  if (!claim || claim.expiresAt < Date.now()) {
+  const claim = state ? await oauthStateStore.peek('google', String(state)).catch(() => null) : null;
+  if (!claim || claim.payload.status !== 'pending') {
     return res
       .status(400)
       .send('Google sign-in expired. Close this tab and click Continue with Google again in the plugin.');
   }
 
   if (!code) {
-    claim.status = 'error';
-    claim.error = 'Google did not return an authorization code. Please try again.';
+    await markGoogleState(state, { status: 'error', error: 'Google did not return an authorization code. Please try again.' });
     return res
       .status(400)
       .send('Google sign-in returned no authorization code. Please try again.');
   }
 
   try {
-    const { data, error } = await claim.client.auth.exchangeCodeForSession(
+    const { client } = createGoogleOAuthClient(openJson(claim.payload.verifier));
+    const { data, error } = await client.auth.exchangeCodeForSession(
       String(code)
     );
 
     if (error || !data?.session) {
       const message = (error && error.message) || 'Google sign-in failed.';
-      claim.status = 'error';
-      claim.error = message;
+      await markGoogleState(state, { status: 'error', error: message, verifier: null });
       console.error('[Design Engineer] Google auth exchange failed:', message);
       return res.status(400).send(`Google sign-in failed: ${message}`);
     }
@@ -864,110 +878,93 @@ async function handleGoogleCallback(code, state, res) {
       console.error('[Design Engineer] Profile upsert warned:', e.message)
     );
 
-    claim.status = 'done';
-    claim.session = {
-      accessToken: session.access_token,
-      refreshToken: session.refresh_token,
-      user: {
-        id: session.user.id,
-        email: session.user.email,
-        created_at: session.user.created_at,
-      },
-    };
+    await markGoogleState(state, {
+      status: 'done',
+      verifier: null,
+      session: sealJson({
+        accessToken: session.access_token,
+        refreshToken: session.refresh_token,
+        user: {
+          id: session.user.id,
+          email: session.user.email,
+          created_at: session.user.created_at,
+        },
+      }),
+    });
 
-    console.log(`[Design Engineer] Google sign-in complete for ${session.user.email}`);
+    console.log('[Design Engineer] Google sign-in complete');
 
     sendAuthComplete(res, 'Google sign-in', session.user.email);
   } catch (e) {
     console.error('[Design Engineer] Google auth callback failed:', e);
-    claim.status = 'error';
-    claim.error = e.message || 'Google sign-in failed.';
+    await markGoogleState(state, { status: 'error', error: e.message || 'Google sign-in failed.', verifier: null });
     res.status(500).send(`Google sign-in failed: ${e.message}`);
   }
+}
+
+async function rejectGoogleCallback(state, req, res) {
+  const oauthError = String(req.query.error);
+  const oauthDescription = String(req.query.error_description || '');
+  console.warn(
+    `[Design Engineer] Google OAuth reported an error: ${oauthError}${oauthDescription ? ` — ${oauthDescription}` : ''}`
+  );
+  if (state) {
+    await markGoogleState(state, {
+      status: 'error',
+      verifier: null,
+      error: `Google refused the sign in (${oauthError}${oauthDescription ? `: ${oauthDescription}` : ''}). Please try again.`,
+    });
+  }
+  return res
+    .status(400)
+    .send(
+      `Google sign-in was not completed (${oauthError}${oauthDescription ? `: ${oauthDescription}` : ''}). Please close this tab and try again.`
+    );
+}
+
+function firstQueryValue(value) {
+  return typeof value === 'string' ? value : Array.isArray(value) ? value[0] : null;
 }
 
 // Current flow: the state arrives as a path segment. GoTrue appends its own
 // query params (?code=..., ?error=..., ?state=...) to redirect_to, so they land
 // in req.query cleanly next to our path-based state.
 app.get('/auth/google/callback/:state', async (req, res) => {
-  const code =
-    typeof req.query.code === 'string'
-      ? req.query.code
-      : Array.isArray(req.query.code)
-        ? req.query.code[0]
-        : null;
-
-  if (req.query.error) {
-    const oauthError = String(req.query.error);
-    const oauthDescription = String(req.query.error_description || '');
-    const claim = req.params.state && googleOauthStates.get(req.params.state);
-    console.warn(
-      `[Design Engineer] Google OAuth reported an error: ${oauthError}${oauthDescription ? ` — ${oauthDescription}` : ''}`,
-      { url: req.originalUrl }
-    );
-    if (claim) {
-      claim.status = 'error';
-      claim.error = `Google refused the sign in (${oauthError}${oauthDescription ? `: ${oauthDescription}` : ''}). Please try again.`;
-    }
-    return res
-      .status(400)
-      .send(
-        `Google sign-in was not completed (${oauthError}${oauthDescription ? `: ${oauthDescription}` : ''}). Please close this tab and try again.`
-      );
-  }
-
-  await handleGoogleCallback(code, req.params.state, res);
+  if (req.query.error) return rejectGoogleCallback(req.params.state, req, res);
+  await handleGoogleCallback(firstQueryValue(req.query.code), req.params.state, res);
 });
 
 // Legacy fallback: flows started before the path-based state fix.
 app.get('/auth/google/callback', async (req, res) => {
   const state = String(req.query.de_state || req.query.state || '').trim();
-  const code =
-    typeof req.query.code === 'string'
-      ? req.query.code
-      : Array.isArray(req.query.code)
-        ? req.query.code[0]
-        : null;
-
-  if (req.query.error) {
-    const oauthError = String(req.query.error);
-    const oauthDescription = String(req.query.error_description || '');
-    const claim = state && googleOauthStates.get(state);
-    console.warn(
-      `[Design Engineer] Google OAuth reported an error: ${oauthError}${oauthDescription ? ` — ${oauthDescription}` : ''}`,
-      { url: req.originalUrl }
-    );
-    if (claim) {
-      claim.status = 'error';
-      claim.error = `Google refused the sign in (${oauthError}${oauthDescription ? `: ${oauthDescription}` : ''}). Please try again.`;
-    }
-    return res
-      .status(400)
-      .send(
-        `Google sign-in was not completed (${oauthError}${oauthDescription ? `: ${oauthDescription}` : ''}). Please close this tab and try again.`
-      );
-  }
-
-  await handleGoogleCallback(code, state, res);
+  if (req.query.error) return rejectGoogleCallback(state, req, res);
+  await handleGoogleCallback(firstQueryValue(req.query.code), state, res);
 });
 
-app.get('/auth/google/status', (req, res) => {
+// Polled by the plugin. A finished session is handed over once, then deleted.
+app.get('/auth/google/status', async (req, res) => {
   const state = String(req.query.state || '').trim();
-
-  const claim = state && googleOauthStates.get(state);
-
-  if (!claim || claim.expiresAt < Date.now()) {
-    return res.json({ status: 'expired' });
+  let claim;
+  try {
+    claim = state ? await oauthStateStore.peek('google', state) : null;
+  } catch {
+    return res.status(503).json({ status: 'pending' });
   }
 
-  if (claim.status === 'error') {
-    return res.json({ status: 'error', error: claim.error });
+  if (!claim) return res.json({ status: 'expired' });
+  if (claim.payload.status === 'error') {
+    await oauthStateStore.take('google', state).catch(() => null);
+    return res.json({ status: 'error', error: claim.payload.error });
   }
-
-  if (claim.status === 'done' && claim.session) {
-    return res.json({ status: 'done', session: claim.session });
+  if (claim.payload.status === 'done' && claim.payload.session) {
+    const taken = await oauthStateStore.take('google', state).catch(() => null);
+    if (!taken) return res.json({ status: 'expired' });
+    try {
+      return res.json({ status: 'done', session: openJson(taken.payload.session) });
+    } catch {
+      return res.json({ status: 'error', error: 'Google sign-in failed. Please try again.' });
+    }
   }
-
   res.json({ status: 'pending' });
 });
 
@@ -1897,7 +1894,11 @@ app.post('/api/screens/fetch', async (req, res) => {
         body,
         prefer: 'resolution=merge-duplicates,return=representation',
       });
-      if (reference) {
+      if (reference && imageStore.enabled) {
+        // Stored as an object; the row keeps only its path.
+        const storedPath = await imageStore.put(referencePath(projectId, safeName), reference.pngBase64);
+        await save({ ...row, reference_path: storedPath, reference_png: null, reference_scale: reference.scale });
+      } else if (reference) {
         try {
           await save({ ...row, reference_png: reference.pngBase64, reference_scale: reference.scale });
         } catch (error) {
@@ -2218,6 +2219,24 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
   const branchName = 'implement/job-' + jobId;
 
   const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'design-engineer-'));
+  // Codex may rotate its refresh token during any run, including one that
+  // later fails. Save it back on every path (only if no other login or build
+  // replaced the saved credential meanwhile), before the temp folder goes.
+  let originalCodexCredential=null;
+  let originalCodexAuth=null;
+  let codexHome=null;
+  let codexSaved=false;
+  async function saveRotatedCodex(){
+    if(codexSaved||!originalCodexCredential||!originalCodexAuth||!codexHome)return;
+    codexSaved=true;
+    try{
+      const updated=readCodexAuthFile(codexHome);
+      if(updated && updated!==originalCodexAuth && parseCodexUser(updated).userId===parseCodexUser(originalCodexAuth).userId){
+        const old=JSON.parse(decryptText(originalCodexCredential));
+        await pgQuery('codex_accounts',{token:auth.token,method:'PATCH',query:'user_id=eq.'+encodeURIComponent(auth.user.id)+'&credential_reference=eq.'+encodeURIComponent(originalCodexCredential),body:{credential_reference:encryptText(JSON.stringify({...old,authJson:updated})),updated_at:new Date().toISOString()}});
+      }
+    }catch{console.warn('[Design Engineer] Codex credential refresh could not be saved');}
+  }
   const worktree = path.join(tempRoot, 'repository');
   const contextDir = path.join(worktree, '.design-engineer', 'context');
 
@@ -2267,8 +2286,6 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
     await fs.promises.mkdir(home,{recursive:true,mode:0o700});
     const agentEnv={};
     let directConnection=null;
-    let originalCodexCredential=null;
-    let originalCodexAuth=null;
     if (selection.agent === 'codex') {
       const legacy=await findCodexAccount(auth.user.id,auth.token);
       if (!legacy?.credential_reference) throw new Error('Codex account must be connected first.');
@@ -2276,6 +2293,7 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
       originalCodexCredential=legacy.credential_reference;
       originalCodexAuth=data.authJson;
       const codexDir=path.join(home,'.codex');
+      codexHome=codexDir;
       await fs.promises.mkdir(codexDir,{recursive:true,mode:0o700});
       if(data.authJson)await fs.promises.writeFile(path.join(codexDir,'auth.json'),data.authJson,{mode:0o600});
       if(data.configToml)await fs.promises.writeFile(path.join(codexDir,'config.toml'),data.configToml,{mode:0o600});
@@ -2325,17 +2343,7 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
       fidelityResult={status:'unavailable',reason:'the fidelity check hit an internal error',target:fidelity.target(),rounds:[]};
     }
 
-    // Persist rotated Codex credentials only if the saved credential has not
-    // changed since this job started (another login/build may have replaced it).
-    if(originalCodexCredential && originalCodexAuth){
-      try{
-        const updated=readCodexAuthFile(path.join(home,'.codex'));
-        if(updated && updated!==originalCodexAuth && parseCodexUser(updated).userId===parseCodexUser(originalCodexAuth).userId){
-          const old=JSON.parse(decryptText(originalCodexCredential));
-          await pgQuery('codex_accounts',{token:auth.token,method:'PATCH',query:'user_id=eq.'+encodeURIComponent(auth.user.id)+'&credential_reference=eq.'+encodeURIComponent(originalCodexCredential),body:{credential_reference:encryptText(JSON.stringify({...old,authJson:updated})),updated_at:new Date().toISOString()}});
-        }
-      }catch{console.warn('[Design Engineer] Codex credential refresh could not be saved');}
-    }
+    await saveRotatedCodex();
     // Replace repository control metadata with the original root-owned copy.
     // Only generated source changes are carried forward to the Git operations.
     await fs.promises.rm(path.join(worktree,'.git'),{recursive:true,force:true});
@@ -2394,6 +2402,7 @@ async function implementScreensInBranch(conn, repository, baseBranch, screens, s
       ...(fidelityResult ? { fidelity: fidelityResult } : {}),
     };
   } finally {
+    await saveRotatedCodex();
     await fs.promises.rm(tempRoot, { recursive: true, force: true });
   }
 }
@@ -2564,7 +2573,7 @@ app.post('/api/screens/plan', async (req, res) => {
     try {
       contextRows = await pgQuery('design_contexts', {
         token: auth.token,
-        query: `project_id=eq.${projectId}&select=screen_name,content,reference_png`,
+        query: `project_id=eq.${projectId}&select=screen_name,content`,
       });
     } catch (error) {
       // Database without migration 012: no reference images, check still runs.
@@ -2654,6 +2663,25 @@ function publicJob(job,{admin=false}={}) {
     error:job.error||null,createdAt:job.created_at,
     startedAt:job.started_at||null,finishedAt:job.finished_at||null};
 }
+// Same rules the build uses to load credentials (see /api/screens/implement):
+// Codex needs a saved ChatGPT sign-in; key-based agents need the provider key.
+// OpenCode can run free models without a key, so it is not checked here.
+const AGENT_KEY_PROVIDER={claude:()=> 'anthropic','gemini-api':()=> 'gemini','direct-api':(p)=>p};
+async function modelConnectionReady(auth,project){
+  let selection;
+  try{
+    selection=validateSelection({agent:project.coding_agent,provider:project.model_provider,model:project.model_id});
+  }catch{return false;}
+  try{
+    if(selection.agent==='codex')return !!(await findCodexAccount(auth.user.id,auth.token))?.credential_reference;
+    const provider=AGENT_KEY_PROVIDER[selection.agent]?.(selection.provider);
+    if(!provider)return true;
+    return !!(await getModelConnection(auth.user.id,provider));
+  }catch{
+    // A lookup outage must not block paying users; the build reports it if real.
+    return true;
+  }
+}
 app.post('/api/jobs',async(req,res)=>{
   const supplied=req.get('x-design-engineer-job-submit')||'';
   const expected=process.env.GATEWAY_SHARED_SECRET||'';
@@ -2672,10 +2700,13 @@ app.post('/api/jobs',async(req,res)=>{
   try{
     // Explicit ownership check: no job is created for an unrelated project.
     const projects=await pgQuery('projects',{token:auth.token,
-      query:'id=eq.'+encodeURIComponent(projectId)+'&select=id,repository,base_branch,stack,coding_agent&limit=1'});
+      query:'id=eq.'+encodeURIComponent(projectId)+'&select=id,repository,base_branch,stack,coding_agent,model_provider,model_id&limit=1'});
     if(!projects?.length||!projects[0].repository||!projects[0].base_branch||
        !['react-js','react-native'].includes(projects[0].stack))
       return res.status(400).json({error:'Choose a valid project, repository, branch and stack first.'});
+    // Refuse before a container starts when the build could only fail at sign-in.
+    if(!(await modelConnectionReady(auth,projects[0])))
+      return res.status(409).json({error:jobErrors.messageFor('MODEL_NOT_CONNECTED'),code:'MODEL_NOT_CONNECTED'});
     const contexts=await pgQuery('design_contexts',{token:auth.token,
       query:'project_id=eq.'+encodeURIComponent(projectId)+'&select=screen_name'});
     const available=new Set((contexts||[]).map(c=>c.screen_name));
@@ -2691,6 +2722,16 @@ app.post('/api/jobs',async(req,res)=>{
       return res.status(402).json({
         error:'Your implementation minutes are exhausted. Upgrade or renew your plan.',
         code:'MINUTES_EXHAUSTED'
+      });
+    if(/MINUTES_TOO_LOW/.test(error?.message||''))
+      return res.status(402).json({
+        error:'A build needs at least 10 minutes available. Upgrade or renew your plan.',
+        code:'MINUTES_TOO_LOW'
+      });
+    if(/BUILD_PAUSED/.test(error?.message||''))
+      return res.status(429).json({
+        error:'Builds are paused for a few hours after 5 failed builds today. Check your AI model and repository, then try again later.',
+        code:'BUILD_PAUSED'
       });
     if(/BUILD_LIMIT/.test(error?.message||''))return res.status(429).json({error:'Build limit reached. Finish active builds or retry later.',code:'BUILD_LIMIT'});
     console.error('[Design Engineer] Job submission failed:',error?.dbCode||error?.status||'database');
@@ -2713,6 +2754,22 @@ app.get('/api/jobs/:jobId',async(req,res)=>{
 });
 
 const { LIMITS, runBoundedJob } = require('./services/job-lifecycle');
+
+async function clearReferenceImages(job){
+  if(!imageStore.enabled||!validJobId(job?.project_id)||!Array.isArray(job?.screens))return;
+  const names=job.screens.map((item)=>sanitizeFileName(item?.screen||item?.name||'')).filter(Boolean);
+  if(!names.length)return;
+  const key=process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const filter='project_id=eq.'+encodeURIComponent(job.project_id)+'&screen_name=in.('+
+    encodeURIComponent(names.map((n)=>'"'+n.replace(/["\\]/g,'')+'"').join(','))+')&reference_path=not.is.null';
+  const response=await fetch(SUPABASE_URL+'/rest/v1/design_contexts?'+filter,{method:'PATCH',
+    headers:{apikey:key,Authorization:'Bearer '+key,'Content-Type':'application/json',Prefer:'return=minimal'},
+    body:JSON.stringify({reference_path:null,reference_png:null})});
+  if(!response.ok)throw new Error('Could not clear reference paths');
+  // Object paths are derived from project and screen, so no read is needed.
+  await imageStore.remove(names.map((name)=>referencePath(job.project_id,name)));
+}
+
 
 // Internal endpoint is unreachable from the public Worker and enabled only
 // inside a Cloudflare per-job Container. No user JWT or provider key is passed
@@ -2759,12 +2816,19 @@ app.post('/internal/jobs/execute',async(req,res)=>{
           failure.code=jobErrors.fromResponse(body).code;
           throw failure;
         }
-        return body.implementations[0];
+        return imageStore.storeBuildImages(jobId,body.implementations[0]);
       },
       meter:()=>billing.meterJob(jobId),
       classify:jobErrors.classify,
-      settle:({status,result})=>billing.finishJob(jobId,status,result,
-        status==='failed'?jobErrors.messageFor(result.errorCode):null),
+      settle:async({status,result})=>{
+        const settled=await billing.finishJob(jobId,status,result,
+          status==='failed'?jobErrors.messageFor(result.errorCode):null);
+        // The Figma export is only the fidelity check's answer key: once a build
+        // succeeds it is deleted. Failed builds keep it for the retry.
+        if(settled&&status==='completed')await clearReferenceImages(job).catch((error)=>
+          console.warn('[Design Engineer] Reference images not cleared:',error?.message||'error'));
+        return settled;
+      },
       exit:exitIdleJob
     }).catch(()=>{
       console.warn('[Design Engineer] Job settlement request failed',jobId);
@@ -2823,9 +2887,11 @@ app.post('/api/screens/implement', async (req, res) => {
 
     let contextRows;
     try {
+      // Only the screens being built, so other screens' images are never loaded.
+      const nameFilter = screenNames.map((n) => '"' + String(n).replace(/["\\]/g, '') + '"').join(',');
       contextRows = await pgQuery('design_contexts', {
         token: auth.token,
-        query: `project_id=eq.${projectId}&select=screen_name,content,reference_png`,
+        query: `project_id=eq.${projectId}&screen_name=in.(${encodeURIComponent(nameFilter)})&select=screen_name,content,reference_png,reference_path`,
       });
     } catch(error) {
       if(!/reference_png|column|schema cache/i.test(String(error?.message||''))) throw error;
@@ -2842,15 +2908,20 @@ app.post('/api/screens/implement', async (req, res) => {
       ])
     );
 
-    const selectedScreens = screenNames.map((name) => {
+    const selectedScreens = await Promise.all(screenNames.map(async (name) => {
       const row = byName.get(name);
       if (!row?.content) {
         throw new Error(
           `Saved Design Context not found for "${name}". Fetch the screens again before starting implementation.`
         );
       }
-      return { name, context: row.content, referencePng: row.reference_png || null };
-    });
+      let referencePng = row.reference_png || null;
+      if (!referencePng && row.reference_path && imageStore.enabled) {
+        // A missing image only means the visual score is "not measured".
+        referencePng = await imageStore.getBase64(row.reference_path).catch(() => null);
+      }
+      return { name, context: row.content, referencePng, referencePath: row.reference_path || null };
+    }));
 
     console.log(
       `[Design Engineer] Starting one implementation branch for ${selectedScreens.length} screen(s).`
