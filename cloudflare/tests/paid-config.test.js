@@ -8,7 +8,8 @@ const docker=readFileSync(new URL('Dockerfile',here),'utf8');
 test('Paid Worker uses one sticky Cloudflare Container and SQLite Durable Object',()=>{
  assert.equal(config.main,'src/paid-containers.js');
  assert.equal(config.containers[0].class_name,'DesignEngineerContainer');
- assert.equal(config.containers[0].instance_type,'standard-1');
+ // The API answers light requests only; builds run in their own containers.
+ assert.equal(config.containers[0].instance_type,'basic');
  assert.equal(config.containers[0].max_instances,1);
  assert.deepEqual(config.migrations[0].new_sqlite_classes,['DesignEngineerContainer']);
  assert.equal(config.durable_objects.bindings[0].name,'BACKEND_CONTAINER');
@@ -46,4 +47,17 @@ test('Queue dispatches to distinct job containers with no OpenCode or credential
  assert(!runtime.includes('IMPLEMENTATION_BUSY'));
  assert(!runtime.includes('apiKey:'));
  assert(!runtime.includes('opencode/big-pickle'));
+});
+
+test('Cost guardrails: build container cap, rate limits, maintenance cron, log sampling',()=>{
+ const job=config.containers.find(c=>c.class_name==='DesignEngineerJobContainer');
+ assert.equal(job.max_instances,50);
+ assert.equal(config.observability.head_sampling_rate,0.1);
+ const limits=Object.fromEntries(config.ratelimits.map(r=>[r.name,r.simple]));
+ assert.deepEqual(limits.API_LIMITER,{limit:240,period:60});
+ assert.deepEqual(limits.BUILD_LIMITER,{limit:6,period:60});
+ assert.deepEqual(config.triggers.crons,['*/5 * * * *','17 21 * * *']);
+ assert.match(runtime,/MAINTENANCE_CRON='17 21 \* \* \*'/);
+ assert.match(runtime,/sleepAfter='5m'/);
+ assert.match(runtime,/\['queued','created_at',20\]/);
 });

@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 // This checks actual Response headers and prevents regressions in job dispatch.
 const edgeSource=readFileSync(new URL('../src/edge-reads.js',import.meta.url),'utf8');
 const source=readFileSync(new URL('../src/paid-containers.js',import.meta.url),'utf8')
-  .replace("import { edgeRead } from './edge-reads.js';",edgeSource)
+  .replace(/import \{[^}]*\} from '\.\/edge-reads\.js';/,edgeSource)
   .replace("import { Container, getContainer } from '@cloudflare/containers';",
     "class Container {}; const getContainer=()=>{throw Error('Unexpected container access')};")
   .replace("import { env as secrets } from 'cloudflare:workers';","const secrets={};");
@@ -78,7 +78,7 @@ test('Edge-generated errors and backend-proxied errors return CORS headers',asyn
   }),{...env,GITHUB_CLIENT_SECRET:''},()=>({fetch:()=>{throw Error('should not fetch')}}));
   assert.equal(missingSecret.status,503);
   cors(missingSecret);
-  const backendError=await worker.route(new Request(base+'/api/projects',{
+  const backendError=await worker.route(new Request(base+'/api/repos',{
     headers:{Origin:'null'}
   }),env,()=>({fetch:()=>Response.json({error:'Backend failed'},{status:500})}));
   assert.equal(backendError.status,500);

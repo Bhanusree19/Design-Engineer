@@ -1,56 +1,285 @@
 
-/* Frequent authenticated reads run directly at the edge. No user-supplied
- * filters are forwarded to service-role requests. Unmigrated routes retain
- * the existing API implementation. */
-export async function edgeRead(request,env,fetchImpl=fetch){
- const url=new URL(request.url), path=url.pathname;
- const match=/^\/api\/jobs\/([0-9a-f-]{36})$/i.exec(path);
- if(request.method!=='GET'||(!match&&!['/healthz','/api/billing/history','/api/billing/status'].includes(path)))return null;
- const respond=(data,status=200)=>Response.json(data,{status,headers:{'cache-control':'no-store'}});
- if(path==='/healthz')return respond({ok:true,service:'design-engineer-backend'});
- const token=request.headers.get('authorization')||'';
- if(!/^Bearer \S+$/.test(token))return respond({error:'Missing access token'},401);
- const base=env.SUPABASE_URL.replace(/\/+$/,'');
- const key=env.SUPABASE_SERVICE_ROLE_KEY;
- async function db(path,body){
-   const r=await fetchImpl(base+'/rest/v1/'+path,{method:body===undefined?'GET':'POST',headers:{apikey:key,authorization:'Bearer '+key,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
-   if(!r.ok)throw Error('Database unavailable');
-   return r.json();
- }
- try{
-   const verified=await fetchImpl(base+'/auth/v1/user',{headers:{apikey:env.SUPABASE_PUBLISHABLE_KEY,authorization:token}});
-   if(verified.status===401||verified.status===403)return respond({error:'Invalid or expired access token',code:'AUTH_EXPIRED'},401);
-   if(!verified.ok)throw Error('Authentication unavailable');
-   const user=await verified.json();
-   if(!/^[0-9a-f-]{36}$/i.test(user.id||''))return respond({error:'Invalid account'},401);
-   const uid=encodeURIComponent(user.id);
-   if(match){
-     const rows=await db('implementation_jobs?id=eq.'+encodeURIComponent(match[1])+'&user_id=eq.'+uid+'&select=id,status,result,error,created_at,started_at,finished_at&limit=1');
-     const job=rows[0];if(!job)return respond({error:'Implementation job not found.'},404);
-     const admin=String(env.ADMIN_USER_IDS||'').split(',').map(v=>v.trim()).includes(user.id)||!!user.email&&String(env.ADMIN_EMAILS||'').toLowerCase().split(',').map(v=>v.trim()).includes(user.email.toLowerCase());
-     let result=job.result||null;
-     if(result?.fidelity){
-       const {fidelity,...rest}=result;
-       const screens=(fidelity.screens||[]).filter(s=>s.previewPng).map(s=>({name:s.name,imagePng:s.previewPng}));
-       result={...rest,preview:{status:screens.length?'ready':'unavailable',screens}};
-       if(admin)result.fidelity={...fidelity,screens:(fidelity.screens||[]).map(({previewPng,...s})=>s)};
-     }
-     return respond({id:job.id,status:job.status,result,error:job.error||null,createdAt:job.created_at,startedAt:job.started_at||null,finishedAt:job.finished_at||null});
-   }
-   if(path==='/api/billing/history'){
-     const data=await db('rpc/billing_history',{p_user:user.id,p_limit:20});
-     return respond({builds:Array.isArray(data?.builds)?data.builds:[],payments:Array.isArray(data?.payments)?data.payments:[]});
-   }
-   await db('rpc/expire_paid_membership',{p_user:user.id});
-   const [usage,plans,subs,renewals]=await Promise.all([
-     db('rpc/minute_balance',{p_user:user.id}),
-     db('plans?is_active=eq.true&slug=in.(free,plus,studio)&select=slug,name,build_minutes,price_inr,currency,features,sort_order&order=sort_order.asc'),
-     db('user_subscriptions?user_id=eq.'+uid+'&select=plan_slug,status,expires_at&limit=1'),
-     db('recurring_subscriptions?user_id=eq.'+uid+'&select=plan_slug,status,cancel_at_period_end&order=created_at.desc&limit=15')
-   ]);
-   const sub=subs[0], r=renewals.find(x=>['created','authenticated','active','pending','halted'].includes(x.status))||renewals[0];
-   const expired=!!sub&&['plus','studio'].includes(sub.plan_slug)&&!!sub.expires_at&&Date.parse(sub.expires_at)<=Date.now();
-   const paymentsEnabled=!!(env.RAZORPAY_KEY_ID&&env.RAZORPAY_KEY_SECRET&&env.RAZORPAY_WEBHOOK_SECRET);
-   return respond({usage,plans,paymentsEnabled,recurringEnabled:paymentsEnabled&&!!(env.RAZORPAY_PLUS_PLAN_ID&&env.RAZORPAY_STUDIO_PLAN_ID),renewal:r?{plan:r.plan_slug,status:r.status,autoRenew:!r.cancel_at_period_end&&r.status==='active',cancelAtPeriodEnd:r.cancel_at_period_end}:null,membership:{expired,previousPlan:expired?sub.plan_slug:null,periodEnd:sub?.expires_at||null}});
- }catch{return respond({error:'Service unavailable. Please retry.'},503);}
+/* Requests the Worker answers itself, without waking the 4 GiB API container.
+ * Everything the plugin reads when it opens (account, projects, links, builds,
+ * model, balance, job status) is a database read. Reads of user-owned rows go
+ * to Supabase with the user's own token, so row-level security still applies;
+ * service-role calls always filter by the verified user ID and never forward
+ * user-supplied filters. Anything not handled here falls through (null). */
+
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IMAGE_PATH=/^jobs\/[0-9a-f-]{36}\/[A-Za-z0-9._-]{1,80}\.png$/;
+const START_BUFFER_SECONDS=10;
+const LINK_FIELDS='id,project_id,repository,branch,app_root,stack,stack_source,repo_context,is_default,last_checked_at,created_at,updated_at';
+const IMAGE_BUCKET='design-engineer-images';
+
+function respond(data,status=200){
+  return Response.json(data,{status,headers:{'cache-control':'no-store'}});
+}
+function list(value,lower){
+  return String(value||'').split(',').map(v=>lower?v.trim().toLowerCase():v.trim()).filter(Boolean);
+}
+export function isAdminUser(env,user){
+  if(!user)return false;
+  if(user.id&&list(env.ADMIN_USER_IDS).includes(user.id))return true;
+  const email=typeof user.email==='string'?user.email.trim().toLowerCase():'';
+  return !!email&&list(env.ADMIN_EMAILS,true).includes(email);
+}
+function toLink(row){
+  return {id:row.id,projectId:row.project_id,repository:row.repository,branch:row.branch,
+    appRoot:row.app_root||'',stack:row.stack||null,stackSource:row.stack_source||null,
+    repoContext:row.repo_context||null,isDefault:!!row.is_default,
+    lastCheckedAt:row.last_checked_at||null,createdAt:row.created_at};
+}
+
+function client(env,fetchImpl,token){
+  const base=env.SUPABASE_URL.replace(/\/+$/,'');
+  const service={apikey:env.SUPABASE_SERVICE_ROLE_KEY,authorization:'Bearer '+env.SUPABASE_SERVICE_ROLE_KEY};
+  const asUser={apikey:env.SUPABASE_PUBLISHABLE_KEY,authorization:token};
+  async function call(path,{headers,body,method}){
+    const r=await fetchImpl(base+'/rest/v1/'+path,{method:method||(body===undefined?'GET':'POST'),
+      headers:{...headers,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+    if(!r.ok)throw Error('Database unavailable');
+    const text=await r.text();
+    return text?JSON.parse(text):null;
+  }
+  return {
+    base,service,
+    db:(path,body)=>call(path,{headers:service,body}),
+    user:(path)=>call(path,{headers:asUser}),
+    async image(path){
+      if(!IMAGE_PATH.test(path||''))return null;
+      const r=await fetchImpl(base+'/storage/v1/object/authenticated/'+IMAGE_BUCKET+'/'+path,{headers:service});
+      if(!r.ok)return null;
+      const bytes=new Uint8Array(await r.arrayBuffer());
+      let s='';for(let i=0;i<bytes.length;i+=0x8000)s+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+      return btoa(s);
+    }
+  };
+}
+
+async function verify(request,env,fetchImpl){
+  const token=request.headers.get('authorization')||'';
+  if(!/^Bearer \S+$/.test(token))return {error:respond({error:'Missing access token'},401)};
+  const verified=await fetchImpl(env.SUPABASE_URL.replace(/\/+$/,'')+'/auth/v1/user',
+    {headers:{apikey:env.SUPABASE_PUBLISHABLE_KEY,authorization:token}});
+  if(verified.status===401||verified.status===403)
+    return {error:respond({error:'Invalid or expired access token',code:'AUTH_EXPIRED'},401)};
+  if(!verified.ok)throw Error('Authentication unavailable');
+  const user=await verified.json();
+  if(!UUID.test(user.id||''))return {error:respond({error:'Invalid account'},401)};
+  return {user,token};
+}
+
+// Previews and heatmaps are stored as objects; the plugin still receives
+// base64 so it needs no change and no extra network permission.
+async function inlineImages(screens,db,admin){
+  return Promise.all((screens||[]).map(async(s)=>{
+    const out={...s};
+    if(!out.previewPng&&out.previewPath)out.previewPng=await db.image(out.previewPath).catch(()=>null);
+    if(admin&&!out.heatmapPng&&out.heatmapPath)out.heatmapPng=await db.image(out.heatmapPath).catch(()=>null);
+    delete out.previewPath;delete out.heatmapPath;
+    return out;
+  }));
+}
+
+const READS=[
+  ['GET',/^\/healthz$/,'health'],
+  ['GET',/^\/api\/billing\/status$/,'billingStatus'],
+  ['GET',/^\/api\/billing\/history$/,'billingHistory'],
+  ['GET',/^\/api\/jobs\/([0-9a-f-]{36})$/i,'job'],
+  ['POST',/^\/api\/jobs\/([0-9a-f-]{36})\/cancel$/i,'cancel'],
+  ['GET',/^\/auth\/me$/,'me'],
+  ['GET',/^\/api\/github\/status$/,'githubStatus'],
+  ['GET',/^\/auth\/codex\/status$/,'codexStatus'],
+  ['GET',/^\/api\/projects$/,'projects'],
+  ['GET',/^\/api\/projects\/([0-9a-f-]{36})$/i,'project'],
+  ['GET',/^\/api\/projects\/([0-9a-f-]{36})\/repos$/i,'repos'],
+  ['GET',/^\/api\/projects\/([0-9a-f-]{36})\/builds$/i,'builds'],
+  ['GET',/^\/api\/account\/model$/,'accountModel'],
+  ['GET',/^\/api\/models\/connections$/,'connections'],
+  ['GET',/^\/api\/admin\/stats$/,'adminStats'],
+];
+
+/** Returns a Response for edge-handled routes, or null to use the API container.
+ *  `stopJob(jobId)` stops a cancelled build's container (injected for tests). */
+export async function edgeRead(request,env,fetchImpl=fetch,{stopJob}={}){
+  const url=new URL(request.url),path=url.pathname;
+  let name=null,param=null;
+  for(const [method,re,n] of READS){
+    const m=request.method===method&&re.exec(path);
+    if(m){name=n;param=m[1]||null;break;}
+  }
+  if(!name)return null;
+  if(name==='health')return respond({ok:true,service:'design-engineer-backend'});
+  if(param&&!UUID.test(param))return respond({error:'Not found.'},404);
+  try{
+    const auth=await verify(request,env,fetchImpl);
+    if(auth.error)return auth.error;
+    const {user}=auth;
+    const db=client(env,fetchImpl,auth.token);
+    const uid=encodeURIComponent(user.id);
+    const admin=isAdminUser(env,user);
+
+    switch(name){
+    case 'job':{
+      const rows=await db.db('implementation_jobs?id=eq.'+encodeURIComponent(param)+'&user_id=eq.'+uid+'&select=id,status,result,error,created_at,started_at,finished_at&limit=1');
+      const job=rows[0];if(!job)return respond({error:'Implementation job not found.'},404);
+      let result=job.result||null;
+      if(result?.fidelity){
+        const {fidelity,...rest}=result;
+        const screens=await inlineImages(fidelity.screens,db,admin);
+        const shown=screens.filter(s=>s.previewPng).map(s=>({name:s.name,imagePng:s.previewPng}));
+        result={...rest,preview:{status:shown.length?'ready':result.previewExpired?'expired':'unavailable',screens:shown}};
+        if(admin)result.fidelity={...fidelity,screens:screens.map(({previewPng,...s})=>s)};
+      }
+      return respond({id:job.id,status:job.status,result,error:job.error||null,createdAt:job.created_at,startedAt:job.started_at||null,finishedAt:job.finished_at||null});
+    }
+    case 'cancel':{
+      const outcome=await db.db('rpc/cancel_metered_job',{p_job:param,p_user:user.id});
+      if(outcome==='not_found')return respond({error:'Implementation job not found.'},404);
+      if(outcome!=='cancelled')return respond({error:'Build has already ended.',code:'BUILD_ENDED'},409);
+      // Stop the container now instead of waiting for its next meter check.
+      if(stopJob)await stopJob(param).catch(()=>console.warn('[Design Engineer] Cancelled build container stop deferred',param));
+      return respond({id:param,status:'cancelled'});
+    }
+    case 'billingHistory':{
+      const data=await db.db('rpc/billing_history',{p_user:user.id,p_limit:20});
+      return respond({builds:Array.isArray(data?.builds)?data.builds:[],payments:Array.isArray(data?.payments)?data.payments:[]});
+    }
+    case 'billingStatus':{
+      await db.db('rpc/expire_paid_membership',{p_user:user.id});
+      const [usage,plans,subs,renewals,pausedUntil]=await Promise.all([
+        db.db('rpc/minute_balance',{p_user:user.id}),
+        db.db('plans?is_active=eq.true&slug=in.(free,plus,studio)&select=slug,name,build_minutes,price_inr,currency,features,sort_order&order=sort_order.asc'),
+        db.db('user_subscriptions?user_id=eq.'+uid+'&select=plan_slug,status,expires_at&limit=1'),
+        db.db('recurring_subscriptions?user_id=eq.'+uid+'&select=plan_slug,status,cancel_at_period_end&order=created_at.desc&limit=15'),
+        db.db('rpc/build_paused_until',{p_user:user.id}).catch(()=>null)
+      ]);
+      const sub=subs[0],r=renewals.find(x=>['created','authenticated','active','pending','halted'].includes(x.status))||renewals[0];
+      const expired=!!sub&&['plus','studio'].includes(sub.plan_slug)&&!!sub.expires_at&&Date.parse(sub.expires_at)<=Date.now();
+      const paymentsEnabled=!!(env.RAZORPAY_KEY_ID&&env.RAZORPAY_KEY_SECRET&&env.RAZORPAY_WEBHOOK_SECRET);
+      return respond({usage,plans,paymentsEnabled,minStartSeconds:600,buildsPausedUntil:pausedUntil||null,
+        recurringEnabled:paymentsEnabled&&!!(env.RAZORPAY_PLUS_PLAN_ID&&env.RAZORPAY_STUDIO_PLAN_ID),
+        renewal:r?{plan:r.plan_slug,status:r.status,autoRenew:!r.cancel_at_period_end&&r.status==='active',cancelAtPeriodEnd:r.cancel_at_period_end}:null,
+        membership:{expired,previousPlan:expired?sub.plan_slug:null,periodEnd:sub?.expires_at||null}});
+    }
+    case 'githubStatus':{
+      const row=(await db.user('github_connections?user_id=eq.'+uid+'&select=github_username,access_token_encrypted&limit=1'))?.[0];
+      const connected=!!row?.access_token_encrypted;
+      return respond({connected,githubUser:connected?row.github_username:null});
+    }
+    case 'codexStatus':{
+      const row=(await db.user('codex_accounts?user_id=eq.'+uid+'&select=codex_email,credential_reference&limit=1'))?.[0];
+      if(row?.credential_reference)return respond({connected:true,codexUser:row.codex_email||'Codex connected',credentialsSaved:true});
+      return respond({connected:false,codexUser:row?.codex_email||null,credentialsSaved:!!row});
+    }
+    case 'me':{
+      const [profiles,github,projects,codex]=await Promise.all([
+        db.user('profiles?id=eq.'+uid+'&select=*&limit=1'),
+        db.user('github_connections?user_id=eq.'+uid+'&select=github_username,access_token_encrypted&limit=1'),
+        db.user('projects?user_id=eq.'+uid+'&order=created_at.desc&select=*'),
+        db.user('codex_accounts?user_id=eq.'+uid+'&select=codex_email,credential_reference&limit=1')
+      ]);
+      const gh=github?.[0],cx=codex?.[0],codexSaved=!!cx?.credential_reference;
+      return respond({
+        user:{id:user.id,email:user.email,created_at:user.created_at},
+        profile:profiles?.[0]||null,
+        github:{connected:!!gh?.access_token_encrypted,githubUser:gh?.access_token_encrypted?gh.github_username:null},
+        projects:Array.isArray(projects)?projects:[],
+        isAdmin:admin,
+        codex:codexSaved?{connected:true,codexUser:cx.codex_email||'Codex connected'}
+          :{connected:false,codexUser:null,credentialsSaved:codexSaved}
+      });
+    }
+    case 'projects':{
+      const rows=await db.user('projects?user_id=eq.'+uid+'&order=created_at.desc&select=*');
+      return respond({projects:Array.isArray(rows)?rows:[]});
+    }
+    case 'project':{
+      const project=(await db.user('projects?id=eq.'+param+'&user_id=eq.'+uid+'&select=*&limit=1'))?.[0];
+      if(!project)return respond({error:'Project not found.'},404);
+      const contexts=await db.user('design_contexts?project_id=eq.'+param+'&select=screen_name,updated_at');
+      return respond({project,fetchedScreens:Array.isArray(contexts)?contexts:[]});
+    }
+    case 'repos':{
+      const project=(await db.user('projects?id=eq.'+param+'&user_id=eq.'+uid+'&select=id,repository,base_branch&limit=1'))?.[0];
+      if(!project)return respond({error:'Project not found.',code:'PROJECT_NOT_FOUND'},404);
+      const rows=(await db.user('project_repos?project_id=eq.'+param+'&select='+LINK_FIELDS+'&order=is_default.desc,created_at.asc'))||[];
+      const active=rows.find(r=>r.repository===project.repository&&r.branch===project.base_branch);
+      return respond({links:rows.map(toLink),activeLinkId:active?active.id:null});
+    }
+    case 'builds':{
+      const project=(await db.user('projects?id=eq.'+param+'&user_id=eq.'+uid+'&select=id&limit=1'))?.[0];
+      if(!project)return respond({error:'Project not found.',code:'PROJECT_NOT_FOUND'},404);
+      const [jobs,history]=await Promise.all([
+        db.db('implementation_jobs?user_id=eq.'+uid+'&project_id=eq.'+param+'&select=id,status,error,result,created_at,started_at,finished_at,repository,base_branch,coding_agent,model_provider,model_id&order=created_at.desc&limit=30'),
+        db.db('rpc/billing_history',{p_user:user.id,p_limit:50}).catch(()=>null)
+      ]);
+      const billed={};for(const b of history?.builds||[])billed[b.jobId]=b;
+      const builds=(jobs||[]).map(j=>{
+        const b=billed[j.id],result=j.result&&typeof j.result==='object'?j.result:{};
+        return {jobId:j.id,status:j.status,repository:j.repository||null,branch:j.base_branch||null,
+          agent:j.coding_agent||null,provider:j.model_provider||null,model:j.model_id||null,
+          screenCount:b?b.screenCount:null,billedSeconds:b?b.billedSeconds:null,
+          pullRequestUrl:result.pullRequestUrl||result.prUrl||result.pr_url||null,
+          fidelity:admin&&result.fidelity&&result.fidelity.status==='measured'
+            ?{score:result.fidelity.score,grade:result.fidelity.grade,target:result.fidelity.target}:null,
+          error:j.error?String(j.error).slice(0,160):null,
+          createdAt:j.created_at,startedAt:j.started_at||null,finishedAt:j.finished_at||null};
+      });
+      return respond({builds,startBufferSeconds:START_BUFFER_SECONDS});
+    }
+    case 'accountModel':{
+      const row=(await db.user('profiles?id=eq.'+uid+'&select=ai_agent,ai_provider,ai_model&limit=1'))?.[0];
+      return respond({model:row?.ai_agent?{agent:row.ai_agent,provider:row.ai_provider,model:row.ai_model||null}:null});
+    }
+    case 'connections':{
+      const rows=await db.db('model_connections?user_id=eq.'+uid+'&select=provider,status,updated_at');
+      return respond({connections:(rows||[]).map(r=>({provider:r.provider,status:r.status,updatedAt:r.updated_at||null}))});
+    }
+    case 'adminStats':{
+      if(!admin)return respond({error:'Not found.'},404);
+      const days=Math.min(90,Math.max(1,Number(url.searchParams.get('days'))||1));
+      return respond(await db.db('rpc/build_stats',{p_days:days}));
+    }
+    }
+    return null;
+  }catch{return respond({error:'Service unavailable. Please retry.'},503);}
+}
+
+/** Daily: delete expired images and flag a falling build success rate. */
+export async function dailyMaintenance(env,fetchImpl=fetch){
+  if(!env.SUPABASE_URL||!env.SUPABASE_SERVICE_ROLE_KEY)return {skipped:true};
+  const db=client(env,fetchImpl,'');
+  const summary={references:0,jobs:0,alert:null};
+  try{
+    const due=await db.db('rpc/image_cleanup_candidates',{p_ref_days:7,p_preview_days:30,p_limit:200});
+    const refPaths=(due?.references||[]).map(r=>r.path);
+    const jobPaths=(due?.jobs||[]).flatMap(j=>j.paths||[]);
+    const paths=[...refPaths,...jobPaths];
+    if(paths.length){
+      const del=await fetchImpl(db.base+'/storage/v1/object/'+IMAGE_BUCKET,{method:'DELETE',
+        headers:{...db.service,'content-type':'application/json'},body:JSON.stringify({prefixes:paths})});
+      if(!del.ok)throw Error('Image delete failed');
+    }
+    for(const ref of due?.references||[]){
+      await fetchImpl(db.base+'/rest/v1/design_contexts?reference_path=eq.'+encodeURIComponent(ref.path),{method:'PATCH',
+        headers:{...db.service,'content-type':'application/json',prefer:'return=minimal'},body:JSON.stringify({reference_path:null})});
+      summary.references++;
+    }
+    for(const job of due?.jobs||[]){
+      await db.db('rpc/forget_job_images',{p_job:job.jobId});
+      summary.jobs++;
+    }
+  }catch(error){console.warn('[Design Engineer] Image clean-up incomplete',error?.message||'error');}
+  try{
+    const stats=await db.db('rpc/build_stats',{p_days:1});
+    const finished=(stats?.completed||0)+(stats?.failed||0);
+    if(finished>=5&&stats.successRate!==null&&stats.successRate<80){
+      summary.alert='Build success rate '+stats.successRate+'% over the last 24 hours ('+stats.completed+' of '+finished+')';
+      // Error level so Cloudflare error alerts and the Issues tab pick it up.
+      console.error('[Design Engineer][ALERT] '+summary.alert,JSON.stringify(stats.failuresByCode||{}));
+    }
+  }catch{console.warn('[Design Engineer] Build stats unavailable');}
+  return summary;
 }

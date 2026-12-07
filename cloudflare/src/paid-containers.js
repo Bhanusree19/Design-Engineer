@@ -3,7 +3,7 @@
 // Billing secrets and monthly plan IDs are forwarded only inside the backend container.
 import { Container, getContainer } from '@cloudflare/containers';
 import { env as secrets } from 'cloudflare:workers';
-import { edgeRead } from './edge-reads.js';
+import { edgeRead, dailyMaintenance } from './edge-reads.js';
 
 const PRIVATE_ENV_KEYS=[
   'SUPABASE_URL','SUPABASE_PUBLISHABLE_KEY','SUPABASE_SERVICE_ROLE_KEY',
@@ -37,7 +37,9 @@ const backendEnv={
 };
 export class DesignEngineerContainer extends Container {
   defaultPort=4000;
-  sleepAfter='20m';
+  // Sign-in state is in Supabase now, so the API container can sleep soon after
+  // the last request. A Codex device sign-in keeps it awake by polling.
+  sleepAfter='5m';
   envVars={...backendEnv,DESIGN_ENGINEER_ROLE:'api'};
 }
 export class DesignEngineerJobContainer extends Container {
@@ -91,20 +93,42 @@ function withCors(response){
   for(const [key,value] of Object.entries(CORS_HEADERS))headers.set(key,value);
   return new Response(response.body,{status:response.status,headers});
 }
-export async function route(request,env,apiContainer){
+export async function route(request,env,apiContainer,jobContainer){
   // Preflight must never start a Container or create an implementation job.
   if(request.method==='OPTIONS' && isAllowedRoute(new URL(request.url).pathname))
     return withCors(new Response(null,{status:204}));
-  return withCors(await routeInternal(request,env,apiContainer));
+  return withCors(await routeInternal(request,env,apiContainer,jobContainer));
 }
+// Per-user (or per-IP when signed out) limits, checked before any container
+// or database work. Missing bindings (local dev) mean no limit.
+async function rateLimited(request,env,url){
+  const auth=request.headers.get('authorization')||'';
+  const ip=request.headers.get('cf-connecting-ip')||'unknown';
+  let key='ip:'+ip;
+  if(auth){
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(auth));
+    key='tok:'+[...new Uint8Array(digest).slice(0,12)].map(b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  const isBuild=request.method==='POST'&&(url.pathname==='/api/screens/implement'||url.pathname==='/api/jobs');
+  const limiter=isBuild?env.BUILD_LIMITER:env.API_LIMITER;
+  if(!limiter?.limit)return false;
+  try{ return !(await limiter.limit({key})).success; }catch{ return false; }
+}
+const RETIRED_ROUTES=new Set(['/auth/signup','/auth/signin']);
 async function routeInternal(request,env,apiContainer=(binding)=>
-  getContainer(binding,'design-engineer-api-v05')){
+  getContainer(binding,'design-engineer-api-v05'),
+  jobContainer=(binding,id)=>getContainer(binding,id)){
   const url=new URL(request.url);
   if(url.pathname==='/__edge/health')return Response.json({
     ok:true,service:'design-engineer-cloudflare-containers',runtime:'workers-paid',
     execution:'per-job-container',queueConnected:!!env.JOBS_QUEUE
   },{headers:{'cache-control':'no-store'}});
   if(!isAllowedRoute(url.pathname))return jsonError('Route not found.',404,'NOT_FOUND');
+  if(RETIRED_ROUTES.has(url.pathname)&&env.ALLOW_PASSWORD_AUTH!=='1')
+    return jsonError('Email sign-in has been retired. Continue with Google.',410,'PASSWORD_AUTH_RETIRED');
+  if(await rateLimited(request,env,url))
+    return new Response(JSON.stringify({error:'Too many requests. Wait a minute and try again.',code:'RATE_LIMITED'}),
+      {status:429,headers:{'content-type':'application/json','retry-after':'60','cache-control':'no-store'}});
   if(env.BUILD_DISPATCH_PAUSED==='1'&&request.method==='POST'&&
      (url.pathname==='/api/screens/implement'||url.pathname==='/api/jobs'))
     return jsonError('Build dispatch is temporarily paused.',503,'BUILD_DISPATCH_PAUSED');
@@ -112,7 +136,8 @@ async function routeInternal(request,env,apiContainer=(binding)=>
   if(missing.length)return jsonError(
     'Cloudflare container secrets missing: '+missing.join(', '),503,'CLOUDFLARE_CONFIG_MISSING');
   try{
-    const direct=await edgeRead(request,env);
+    const direct=await edgeRead(request,env,fetch,{
+      stopJob:(jobId)=>jobContainer(env.JOB_CONTAINER,'job-'+jobId).stopIfRunning()});
     if(direct)return direct;
     const container=apiContainer(env.BACKEND_CONTAINER);
     if(url.pathname==='/api/screens/implement'&&request.method==='POST'){
@@ -211,7 +236,7 @@ export async function reconcileStaleJobs(env,fetchImpl=fetch,
   const auth={apikey:key,Authorization:'Bearer '+key,'Content-Type':'application/json'};
   for(const [status,field,ageMinutes] of [
     ['running','started_at',18],
-    ['queued','created_at',50]
+    ['queued','created_at',20]
   ]){
     const cutoff=new Date(Date.now()-ageMinutes*60000).toISOString();
     const lookup=base+'?status=eq.'+status+'&'+field+'=lt.'+
@@ -268,11 +293,15 @@ export async function reconcileDeadLetters(batch,env,fetchImpl=fetch){
   }
 }
 
+// 21:17 UTC = 02:47 IST, a quiet hour. Must match wrangler.jsonc triggers.
+export const MAINTENANCE_CRON='17 21 * * *';
 export default {
   fetch(request,env){return route(request,env)},
   queue(batch,env){
     return batch.queue==='design-engineer-v05-jobs-dlq'
       ?reconcileDeadLetters(batch,env):consume(batch,env);
   },
-  scheduled(controller,env,ctx){ctx.waitUntil(reconcileStaleJobs(env))}
+  scheduled(controller,env,ctx){
+    ctx.waitUntil(controller.cron===MAINTENANCE_CRON?dailyMaintenance(env):reconcileStaleJobs(env));
+  }
 };

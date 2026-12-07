@@ -12,14 +12,14 @@
     {
       "class_name": "DesignEngineerContainer",
       "image": "./Dockerfile",
-      "instance_type": "standard-1",
+      "instance_type": "basic",
       "max_instances": 1
     },
     {
       "class_name": "DesignEngineerJobContainer",
       "image": "./Dockerfile",
       "instance_type": "standard-1",
-      "max_instances": 20
+      "max_instances": 50
     }
   ],
   "durable_objects": {
@@ -71,9 +71,14 @@
       }
     ]
   },
+  "ratelimits": [
+    { "name": "API_LIMITER", "namespace_id": "8101", "simple": { "limit": 240, "period": 60 } },
+    { "name": "BUILD_LIMITER", "namespace_id": "8102", "simple": { "limit": 6, "period": 60 } }
+  ],
   "triggers": {
     "crons": [
-      "*/5 * * * *"
+      "*/5 * * * *",
+      "17 21 * * *"
     ]
   }
 }
