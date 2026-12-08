@@ -212,3 +212,49 @@ test('only admins can list problem reports', async () => {
   const {fetchImpl}=fakeDb([[/problem_reports\?/,Response.json([{id:'r1',message:'m'}])]]);
   assert.equal((await edgeRead(req('/api/admin/reports'),env,fetchImpl)).status,404);
 });
+
+import {createCipheriv,randomBytes,createHash} from 'node:crypto';
+function nodeEncrypt(text,raw){
+  const key=/^[0-9a-f]{64}$/i.test(raw)?Buffer.from(raw,'hex'):createHash('sha256').update(raw).digest();
+  const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',key,iv);
+  const enc=Buffer.concat([c.update(text,'utf8'),c.final()]);
+  return [iv.toString('base64'),c.getAuthTag().toString('base64'),enc.toString('base64')].join(':');
+}
+
+test('the Worker reads tokens the backend encrypted (both key formats)', async () => {
+  const {decryptText}=await import('../src/edge-reads.js');
+  assert.equal(await decryptText(nodeEncrypt('gho_secret','a passphrase'),'a passphrase'),'gho_secret');
+  const hex='ab'.repeat(32);
+  assert.equal(await decryptText(nodeEncrypt('gho_other',hex),hex),'gho_other');
+  await assert.rejects(()=>decryptText(nodeEncrypt('x','one key'),'another key'));
+});
+
+test('sign-in renewal is answered at the edge with the backend\'s response shape', async () => {
+  const calls=[];
+  const fetchImpl=async(url,init)=>{calls.push({url:String(url),body:init.body,apikey:init.headers.apikey});
+    return Response.json({access_token:'new-at',refresh_token:'new-rt',user:{id:uid,email:'a@example.com',created_at:'t'}});};
+  const res=await edgeRead(new Request('https://w.example/auth/refresh',{method:'POST',body:JSON.stringify({refreshToken:'old-rt'})}),env,fetchImpl);
+  assert.deepEqual(await res.json(),{accessToken:'new-at',refreshToken:'new-rt',user:{id:uid,email:'a@example.com',created_at:'t'}});
+  assert.equal(calls[0].url,'https://db.example/auth/v1/token?grant_type=refresh_token');
+  assert.equal(calls[0].apikey,'anon','publishable key, never the service role');
+  const expired=await edgeRead(new Request('https://w.example/auth/refresh',{method:'POST',body:JSON.stringify({refreshToken:'bad'})}),env,
+    async()=>Response.json({error:'invalid_grant'},{status:400}));
+  assert.equal(expired.status,401);
+  assert.equal((await expired.json()).code,'AUTH_EXPIRED');
+});
+
+test('single-branch sync check runs at the edge; the full branch list still goes to the container', async () => {
+  const e={...env,ENCRYPTION_KEY:'k'.repeat(40)};
+  const gh=[];
+  const {fetchImpl}=fakeDb([
+    [/github_connections\?/,()=>Response.json([{access_token_encrypted:nodeEncrypt('gho_tok','k'.repeat(40))}])],
+    [/api\.github\.com\/repos\/Bhanusree19\/testRepo\/branches\/test01$/,(c)=>{gh.push(c);return Response.json({name:'test01'});}],
+    [/api\.github\.com\/repos\/Bhanusree19\/testRepo\/branches\/gone$/,()=>new Response('{}',{status:404})]
+  ]);
+  const ok=await edgeRead(req('/api/repos/Bhanusree19/testRepo/branches?branch=test01'),e,fetchImpl);
+  assert.deepEqual(await ok.json(),{branches:[{name:'test01'}]});
+  assert.equal(gh.length,1);
+  const gone=await edgeRead(req('/api/repos/Bhanusree19/testRepo/branches?branch=gone'),e,fetchImpl);
+  assert.deepEqual(await gone.json(),{branches:[]});
+  assert.equal(await edgeRead(req('/api/repos/Bhanusree19/testRepo/branches'),e,()=>assert.fail('no fetch')),null);
+});

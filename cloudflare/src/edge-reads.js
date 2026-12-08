@@ -100,6 +100,8 @@ const READS=[
   ['GET',/^\/api\/admin\/stats$/,'adminStats'],
   ['POST',/^\/api\/support\/report$/,'report'],
   ['GET',/^\/api\/admin\/reports$/,'adminReports'],
+  ['POST',/^\/auth\/refresh$/,'refresh'],
+  ['GET',/^\/api\/repos\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})\/branches$/,'branchCheck'],
 ];
 
 /** Returns a Response for edge-handled routes, or null to use the API container.
@@ -109,11 +111,14 @@ export async function edgeRead(request,env,fetchImpl=fetch,{stopJob}={}){
   let name=null,param=null;
   for(const [method,re,n] of READS){
     const m=request.method===method&&re.exec(path);
-    if(m){name=n;param=m[1]||null;break;}
+    if(m){name=n;param=m[1]||null;var param2=m[2]||null;break;}
   }
   if(!name)return null;
   if(name==='health')return respond({ok:true,service:'design-engineer-backend'});
-  if(param&&!UUID.test(param))return respond({error:'Not found.'},404);
+  if(name==='refresh')return refreshSession(request,env,fetchImpl);
+  // Only the single-branch sync check runs here; the full list stays in the container.
+  if(name==='branchCheck'&&!url.searchParams.get('branch'))return null;
+  if(param&&name!=='branchCheck'&&!UUID.test(param))return respond({error:'Not found.'},404);
   try{
     const auth=await verify(request,env,fetchImpl);
     if(auth.error)return auth.error;
@@ -259,6 +264,21 @@ export async function edgeRead(request,env,fetchImpl=fetch,{stopJob}={}){
       const rows=await db.db('problem_reports?status=eq.open&select=id,user_id,job_id,message,plugin_version,created_at&order=created_at.desc&limit=100');
       return respond({reports:rows||[]});
     }
+    case 'branchCheck':{
+      const branch=url.searchParams.get('branch');
+      if(!branch||branch.length>250)return respond({error:'Invalid branch.'},400);
+      const row=(await db.user('github_connections?user_id=eq.'+uid+'&select=access_token_encrypted&limit=1'))?.[0];
+      let token=null;
+      try{token=row?.access_token_encrypted?await decryptText(row.access_token_encrypted,env.ENCRYPTION_KEY):null;}catch{token=null;}
+      if(!token)return respond({error:'GitHub is not connected. Connect GitHub in the plugin first.',code:'GITHUB_REAUTH_REQUIRED'},401);
+      const r=await fetchImpl('https://api.github.com/repos/'+encodeURIComponent(param)+'/'+encodeURIComponent(param2)+'/branches/'+encodeURIComponent(branch),
+        {headers:{Accept:'application/json',Authorization:'Bearer '+token,'User-Agent':'design-engineer-plugin'}});
+      if(r.status===401)return respond({error:'GitHub authorization expired or was revoked. Reconnect GitHub in the plugin.',code:'GITHUB_REAUTH_REQUIRED'},401);
+      if(r.status===404)return respond({branches:[]});
+      const data=await r.json().catch(()=>null);
+      if(r.ok&&data?.name===branch)return respond({branches:[{name:data.name}]});
+      return respond({error:'Unexpected GitHub response'},r.status===403?403:502);
+    }
     case 'adminStats':{
       if(!admin)return respond({error:'Not found.'},404);
       const days=Math.min(90,Math.max(1,Number(url.searchParams.get('days'))||1));
@@ -267,6 +287,39 @@ export async function edgeRead(request,env,fetchImpl=fetch,{stopJob}={}){
     }
     return null;
   }catch{return respond({error:'Service unavailable. Please retry.'},503);}
+}
+
+/* Renews the plugin's sign-in with Supabase directly: the most common request
+ * when the plugin opens, so it must never wake a container. Same response as
+ * the backend's /auth/refresh. */
+async function refreshSession(request,env,fetchImpl){
+  let body={};try{body=await request.json();}catch{body={};}
+  const refreshToken=typeof body.refreshToken==='string'?body.refreshToken:'';
+  if(!refreshToken)return respond({error:'refreshToken is required.'},400);
+  try{
+    const r=await fetchImpl(env.SUPABASE_URL.replace(/\/+$/,'')+'/auth/v1/token?grant_type=refresh_token',{method:'POST',
+      headers:{apikey:env.SUPABASE_PUBLISHABLE_KEY,'content-type':'application/json'},body:JSON.stringify({refresh_token:refreshToken})});
+    if(r.status>=400&&r.status<500)return respond({error:'Your session expired. Please sign in again.',code:'AUTH_EXPIRED'},401);
+    if(!r.ok)throw Error('Authentication unavailable');
+    const s=await r.json();
+    if(!s?.access_token||!s?.user?.id)return respond({error:'Your session expired. Please sign in again.',code:'AUTH_EXPIRED'},401);
+    return respond({accessToken:s.access_token,refreshToken:s.refresh_token,
+      user:{id:s.user.id,email:s.user.email,created_at:s.user.created_at}});
+  }catch{return respond({error:'Service unavailable. Please retry.'},503);}
+}
+
+/* Reads values the backend encrypted (AES-256-GCM, "iv:tag:data" in base64).
+ * The key is derived exactly as the backend does from ENCRYPTION_KEY. */
+const b64=(v)=>Uint8Array.from(atob(v),c=>c.charCodeAt(0));
+export async function decryptText(payload,rawKey){
+  const [iv,tag,data]=String(payload||'').split(':');
+  if(!iv||!tag||!data||!rawKey)throw Error('Malformed encrypted payload');
+  const keyBytes=/^[0-9a-fA-F]{64}$/.test(rawKey)
+    ?Uint8Array.from(rawKey.match(/../g),h=>parseInt(h,16))
+    :new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(rawKey)));
+  const key=await crypto.subtle.importKey('raw',keyBytes,'AES-GCM',false,['decrypt']);
+  const d=b64(data),t=b64(tag),joined=new Uint8Array(d.length+t.length);joined.set(d);joined.set(t,d.length);
+  return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(iv),tagLength:128},key,joined));
 }
 
 /** Daily: delete expired images and flag a falling build success rate. */
